@@ -2,11 +2,12 @@
 //!
 //! Reads only what console routing and the `info` readers need: the
 //! primary volume descriptor at sector 16, the root directory extent, a
-//! few root-level names (`SYSTEM.CNF`, `PSP_GAME`, `UMD_DATA.BIN`), and
-//! named files up to one subdirectory deep. `SYSTEM.CNF` distinguishes
-//! PS2 (`BOOT2`) from PS1 (`BOOT`); the sector count splits CD-media from
-//! DVD-media PS2 discs. Everything is positional reads of a handful of
-//! sectors, so probing a 4 GB image costs the same as a 4 MB one.
+//! few root-level names (`SYSTEM.CNF`, `PSP_GAME`, `UMD_DATA.BIN`,
+//! `PS3_DISC.SFB`), and named files up to one subdirectory deep.
+//! `SYSTEM.CNF` distinguishes PS2 (`BOOT2`) from PS1 (`BOOT`); the sector
+//! count splits CD-media from DVD-media PS2 discs. Everything is positional
+//! reads of a handful of sectors, so probing a 4 GB image costs the same as
+//! a 4 MB one.
 //!
 //! Reads go through [`SectorSource`], so the same probe runs over a plain
 //! ISO file, a CUE/BIN data track, or a CSO/CHD container that decodes
@@ -63,6 +64,7 @@ pub enum DiscKind {
     Ps2Cd,
     Psp,
     Ps1,
+    Ps3,
     UnknownIso,
 }
 
@@ -74,26 +76,31 @@ impl DiscKind {
             DiscKind::Ps2Cd => "PS2 (CD)",
             DiscKind::Psp => "PSP",
             DiscKind::Ps1 => "PS1",
+            DiscKind::Ps3 => "PS3",
             DiscKind::UnknownIso => "unknown",
         }
     }
 
-    /// Console family alone, without the medium: `"PS1"`, `"PS2"`, `"PSP"`.
+    /// Console family alone, without the medium: `"PS1"`, `"PS2"`, `"PSP"`,
+    /// `"PS3"`.
     pub fn console_label(self) -> &'static str {
         match self {
             DiscKind::Ps2Dvd | DiscKind::Ps2Cd => "PS2",
             DiscKind::Psp => "PSP",
             DiscKind::Ps1 => "PS1",
+            DiscKind::Ps3 => "PS3",
             DiscKind::UnknownIso => "unknown",
         }
     }
 
-    /// Physical medium the disc shipped on: `"CD"`, `"DVD"`, or `"UMD"`.
+    /// Physical medium the disc shipped on: `"CD"`, `"DVD"`, `"UMD"`, or
+    /// `"BD"`.
     pub fn media_label(self) -> &'static str {
         match self {
             DiscKind::Ps2Dvd => "DVD",
             DiscKind::Ps2Cd | DiscKind::Ps1 => "CD",
             DiscKind::Psp => "UMD",
+            DiscKind::Ps3 => "BD",
             DiscKind::UnknownIso => "unknown",
         }
     }
@@ -211,6 +218,10 @@ fn classify<S: SectorSource>(
         return Ok(DiscKind::Psp);
     }
 
+    if matches!(find_in_dir(&root, "PS3_DISC.SFB"), Some(entry) if !entry.is_dir) {
+        return Ok(DiscKind::Ps3);
+    }
+
     if let Some(entry) = find_in_dir(&root, "SYSTEM.CNF") {
         let cnf = read_extent(
             src,
@@ -218,14 +229,14 @@ fn classify<S: SectorSource>(
             entry.size.min(SECTOR as u32),
             MAX_FILE_BYTES,
         )?;
-        if contains(&cnf, b"BOOT2") {
+        if has_cnf_key(&cnf, b"BOOT2") {
             return Ok(if volume.total_sectors > CD_MAX_SECTORS {
                 DiscKind::Ps2Dvd
             } else {
                 DiscKind::Ps2Cd
             });
         }
-        if contains(&cnf, b"BOOT") {
+        if has_cnf_key(&cnf, b"BOOT") {
             return Ok(DiscKind::Ps1);
         }
     }
@@ -240,7 +251,13 @@ struct DirEntry {
     is_dir: bool,
 }
 
-fn read_extent<S: SectorSource>(src: &mut S, lba: u32, size: u32, cap: u32) -> io::Result<Vec<u8>> {
+/// Reads `size` bytes (at most `cap`) of the extent starting at `lba`.
+pub(crate) fn read_extent<S: SectorSource>(
+    src: &mut S,
+    lba: u32,
+    size: u32,
+    cap: u32,
+) -> io::Result<Vec<u8>> {
     let size = size.min(cap) as usize;
     let mut out = Vec::with_capacity(size.next_multiple_of(SECTOR));
     let mut sector = [0u8; SECTOR];
@@ -296,6 +313,29 @@ fn strip_version(name: &[u8]) -> &[u8] {
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The `(key, value)` of each `key = value` line of `SYSTEM.CNF`, split on CR
+/// or LF, with ASCII whitespace and NUL trimmed around both.
+pub(crate) fn cnf_lines(cnf: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    let cnf = cnf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(cnf);
+    cnf.split(|&b| b == b'\r' || b == b'\n').filter_map(|line| {
+        let (key, value) = line.split_at(line.iter().position(|&b| b == b'=')?);
+        Some((trim_cnf(key), trim_cnf(&value[1..])))
+    })
+}
+
+fn trim_cnf(s: &[u8]) -> &[u8] {
+    let is_pad = |b: &u8| b.is_ascii_whitespace() || *b == 0;
+    let start = s.iter().position(|b| !is_pad(b)).unwrap_or(s.len());
+    let end = s.iter().rposition(|b| !is_pad(b)).map_or(start, |i| i + 1);
+    &s[start..end]
+}
+
+/// Whether `SYSTEM.CNF` has a `key = value` line for exactly `key`, so a
+/// PS1 `BOOT` path that mentions `BOOT2` stays a PS1 disc.
+fn has_cnf_key(cnf: &[u8], key: &[u8]) -> bool {
+    cnf_lines(cnf).any(|(k, _)| k == key)
 }
 
 #[cfg(test)]
@@ -466,6 +506,50 @@ mod tests {
     }
 
     #[test]
+    fn a_ps1_boot_path_naming_boot2_stays_ps1() {
+        let iso = make_iso(&IsoSpec {
+            system_id: b"PLAYSTATION",
+            volume_sectors: 300_000,
+            root_entries: &[(b"SYSTEM.CNF;1", false)],
+            file_content: b"BOOT = cdrom:\\BOOT2.EXE;1\r\nTCB = 4\r\n",
+        });
+        assert_eq!(detect_bytes(&iso), DiscKind::Ps1);
+    }
+
+    fn detect_cnf(cnf: &[u8]) -> DiscKind {
+        detect_bytes(&make_iso(&IsoSpec {
+            system_id: b"PLAYSTATION",
+            volume_sectors: 300_000,
+            root_entries: &[(b"SYSTEM.CNF;1", false)],
+            file_content: cnf,
+        }))
+    }
+
+    #[test]
+    fn a_utf8_bom_before_boot_stays_ps1() {
+        assert_eq!(
+            detect_cnf(b"\xEF\xBB\xBFBOOT = cdrom:\\SLUS_999.99;1\r\n"),
+            DiscKind::Ps1
+        );
+    }
+
+    #[test]
+    fn leading_nuls_before_boot2_stay_ps2() {
+        assert_eq!(
+            detect_cnf(b"\0\0BOOT2 = cdrom0:\\SLUS_999.99;1\r\n"),
+            DiscKind::Ps2Cd
+        );
+    }
+
+    #[test]
+    fn cr_only_line_endings_still_find_boot2() {
+        assert_eq!(
+            detect_cnf(b"VER = 1.00\rBOOT2 = cdrom0:\\SLUS_999.99;1\r"),
+            DiscKind::Ps2Cd
+        );
+    }
+
+    #[test]
     fn detects_ps1_via_boot_line() {
         let cnf: &[u8] = b"BOOT = cdrom:\\SLUS_000.01;1\r\nTCB = 4\r\n";
         let iso = make_iso(&IsoSpec {
@@ -494,6 +578,25 @@ mod tests {
             file_content: &[],
         });
         assert_eq!(detect_bytes(&by_dir), DiscKind::Psp);
+    }
+
+    #[test]
+    fn detects_ps3_by_root_disc_sfb_file() {
+        let iso = make_iso(&IsoSpec {
+            system_id: b"",
+            volume_sectors: 20,
+            root_entries: &[(b"PS3_DISC.SFB;1", false)],
+            file_content: b".SFB",
+        });
+        assert_eq!(detect_bytes(&iso), DiscKind::Ps3);
+
+        let dir_named_sfb = make_iso(&IsoSpec {
+            system_id: b"",
+            volume_sectors: 20,
+            root_entries: &[(b"PS3_DISC.SFB", true)],
+            file_content: &[],
+        });
+        assert_eq!(detect_bytes(&dir_named_sfb), DiscKind::UnknownIso);
     }
 
     #[test]

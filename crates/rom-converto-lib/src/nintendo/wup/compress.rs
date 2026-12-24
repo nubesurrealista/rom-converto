@@ -6,7 +6,8 @@
 //! - **NUS directory**: `title.tmd` + `title.tik` + `*.app`, decrypted
 //!   on the fly via the Wii U common key
 //! - **Disc image**: `.wud` or `.wux`, decrypted via a per-disc master
-//!   key (sibling `game.key` or explicit path)
+//!   key (explicit path, or the search in
+//!   [`resolve_disc_key`](crate::nintendo::wup::disc::resolve_disc_key))
 //!
 //! Output is a single `.wua` that may bundle multiple titles
 //! (base + update + DLC each in their own subfolder).
@@ -18,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::nintendo::wup::disc::DiscKeySource;
 use crate::nintendo::wup::disc::compress::{
     DiscTitlePlan, compress_prepared_disc_title, prepare_disc_title,
 };
@@ -28,6 +30,7 @@ use crate::nintendo::wup::loadiine::{
 use crate::nintendo::wup::nus::compress::{
     NusTitlePlan, compress_prepared_nus_title_with_cancel, prepare_nus_title,
 };
+use crate::nintendo::wup::nus::layout::{content_id, file_names, pick_nus_names};
 use crate::util::worker_pool::parallelism;
 use crate::util::{CancelToken, Cancelled, ProgressReporter, scratch_output_file};
 use crate::zar::{
@@ -69,11 +72,15 @@ pub struct TitleInput {
     pub dir: PathBuf,
     /// Optional explicit format, skipping auto-detection.
     pub format: Option<TitleInputFormat>,
-    /// Optional override path for the disc master key. Ignored for
-    /// non-disc inputs. If `None` and the input is a disc image, the
-    /// loader falls back to `<input>.key` and then `game.key` in the
-    /// same directory.
+    /// Disc key file or disc key list, read instead of every other key
+    /// source. Ignored for non-disc inputs. If `None` and the input is a
+    /// disc image, the key is searched as
+    /// [`resolve_disc_key`](crate::nintendo::wup::disc::resolve_disc_key)
+    /// describes.
     pub key_path: Option<PathBuf>,
+    /// The path the user passed when `dir` is a staged copy of it, such as
+    /// an archive. Disc keys are looked up beside it.
+    pub basis: Option<PathBuf>,
 }
 
 impl TitleInput {
@@ -83,6 +90,7 @@ impl TitleInput {
             dir: dir.into(),
             format: None,
             key_path: None,
+            basis: None,
         }
     }
 
@@ -92,6 +100,7 @@ impl TitleInput {
             dir: disc.into(),
             format: Some(TitleInputFormat::Disc),
             key_path: Some(key),
+            basis: None,
         }
     }
 }
@@ -153,67 +162,15 @@ pub fn detect_title_format(path: &Path) -> WupResult<TitleInputFormat> {
     }
     // NUS covers both the canonical Nintendo layout
     // (`title.tmd` + `title.tik` + `{id}.app`) and the community
-    // layout (`tmd.<N>` + optional `cetk.<N>` + `{id}` with no
-    // extension). A TMD plus at least one content file is enough;
-    // the ticket is optional because the loader can derive the title
-    // key for any CDN-minted title.
-    if has_any_tmd(path)? && has_any_content_file(path)? {
+    // layout (`tmd` or `tmd.<N>` + optional `cetk` or `cetk.<N>` +
+    // `{id}` with no extension). A TMD plus at least one content file
+    // is enough; the ticket is optional because the loader can derive
+    // the title key for any CDN-minted title.
+    let names = file_names(path)?;
+    if pick_nus_names(&names).is_some() && names.iter().any(|name| content_id(name).is_some()) {
         return Ok(TitleInputFormat::Nus);
     }
     Err(WupError::UnrecognizedTitleDirectory(path.to_path_buf()))
-}
-
-/// True when the directory contains either a canonical `title.tmd`
-/// or any `tmd.<digits>` file.
-fn has_any_tmd(dir: &Path) -> WupResult<bool> {
-    if dir.join("title.tmd").is_file() {
-        return Ok(true);
-    }
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-            continue;
-        }
-        if let Some(name) = entry.file_name().to_str()
-            && let Some(rest) = name.strip_prefix("tmd.")
-            && rest.chars().all(|c| c.is_ascii_digit())
-            && !rest.is_empty()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// True when the directory has at least one content file of the
-/// form `{id:08x}` or `{id:08x}.app`. Ignores `.h3` sidecars and
-/// any other trailing extension.
-fn has_any_content_file(dir: &Path) -> WupResult<bool> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-            continue;
-        }
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if is_content_filename(name) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn is_content_filename(name: &str) -> bool {
-    // Strip an optional ".app" suffix, then accept iff the remainder
-    // is exactly 8 lowercase hex digits. This rules out `.h3`
-    // sidecars (not 8 hex) and short partial names.
-    let core = name.strip_suffix(".app").unwrap_or(name);
-    core.len() == 8
-        && core
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
 /// Derive the default `.wua` output path from an input title directory or
@@ -432,11 +389,11 @@ fn compress_titles_with_cancel(
     }
     // Resolve formats up front so a later title failing detection
     // doesn't waste work on earlier ones.
-    let resolved: Vec<(PathBuf, TitleInputFormat, Option<PathBuf>)> = titles
+    let resolved: Vec<(&TitleInput, TitleInputFormat)> = titles
         .iter()
         .map(|t| match t.format {
-            Some(f) => Ok((t.dir.clone(), f, t.key_path.clone())),
-            None => detect_title_format(&t.dir).map(|f| (t.dir.clone(), f, t.key_path.clone())),
+            Some(f) => Ok((t, f)),
+            None => detect_title_format(&t.dir).map(|f| (t, f)),
         })
         .collect::<WupResult<Vec<_>>>()?;
 
@@ -448,7 +405,8 @@ fn compress_titles_with_cancel(
     // through the pipeline.
     let mut read_total_bytes: u64 = 0;
     let mut prepared = Vec::with_capacity(resolved.len());
-    for (path, format, key_path) in resolved {
+    for (title, format) in resolved {
+        let path = title.dir.clone();
         let (n, plan) = match format {
             TitleInputFormat::Loadiine => (
                 estimate_loadiine_uncompressed_bytes(&path)?,
@@ -459,7 +417,9 @@ fn compress_titles_with_cancel(
                 (plan.uncompressed_bytes(), PreparedTitlePlan::Nus(plan))
             }
             TitleInputFormat::Disc => {
-                let plan = prepare_disc_title(&path, key_path.as_deref())?;
+                let basis = title.basis.as_deref().unwrap_or(&path);
+                let key = DiscKeySource::new(basis, &path, title.key_path.clone());
+                let plan = prepare_disc_title(&path, &key)?;
                 (plan.uncompressed_bytes(), PreparedTitlePlan::Disc(plan))
             }
         };
@@ -554,7 +514,7 @@ mod tests {
         std::fs::create_dir_all(root.join("content")).unwrap();
         std::fs::write(root.join("meta").join("meta.xml"), b"<menu/>").unwrap();
         let app_xml = format!(
-            "<app><title_id>{title_id_hex}</title_id><title_version>{title_version}</title_version></app>"
+            "<app><title_id>{title_id_hex}</title_id><title_version type=\"hexBinary\" length=\"2\">{title_version:04X}</title_version></app>"
         );
         std::fs::write(root.join("code").join("app.xml"), app_xml.as_bytes()).unwrap();
         std::fs::write(root.join("code").join("cos.xml"), b"<cos/>").unwrap();
@@ -822,6 +782,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[test]
     fn compress_titles_bundles_two_nus_titles() {
         use crate::nintendo::wup::common_keys::WII_U_COMMON_KEY;
@@ -866,7 +827,7 @@ mod tests {
             let mut enc_key = title_key;
             let mut key_iv = [0u8; 16];
             key_iv[0..8].copy_from_slice(&title_id.to_be_bytes());
-            encrypt(&WII_U_COMMON_KEY, &key_iv, &mut enc_key);
+            encrypt(&WII_U_COMMON_KEY.unwrap(), &key_iv, &mut enc_key);
             ticket[0x1BF..0x1CF].copy_from_slice(&enc_key);
             ticket[0x1DC..0x1E4].copy_from_slice(&title_id.to_be_bytes());
             ticket[0x1E6..0x1E8].copy_from_slice(&title_version.to_be_bytes());
@@ -1160,6 +1121,91 @@ mod tests {
             derive_wua_path(Path::new("/roms/game.WUX")),
             PathBuf::from("/roms/game.wua")
         );
+    }
+
+    #[test]
+    fn detect_nus_layout_with_the_raw_cdn_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tmd"), b"fake").unwrap();
+        std::fs::write(dir.path().join("cetk"), b"fake").unwrap();
+        std::fs::write(dir.path().join("00000000"), b"fake").unwrap();
+        std::fs::write(dir.path().join("00000000.h3"), [0u8; 20]).unwrap();
+        assert_eq!(
+            detect_title_format(dir.path()).unwrap(),
+            TitleInputFormat::Nus
+        );
+    }
+
+    mod cdn_titles {
+        use super::*;
+        use crate::nintendo::wup::test_fixtures::{WupTicketMode, write_wup_cdn_title};
+
+        const TITLE_ID: u64 = 0x0005_0000_1010_1000;
+
+        /// Compress a fixture title and return the error text, which a
+        /// ticketless title with an unusable key must make name the ticket.
+        fn compress_error(ticket: WupTicketMode) -> String {
+            let dir = tempfile::tempdir().unwrap();
+            let title = dir.path().join("title");
+            write_wup_cdn_title(&title, TITLE_ID, ticket, true);
+            let output = dir.path().join("out.wua");
+            compress_title(&title, &output, WupCompressOptions::default(), &NoProgress)
+                .unwrap_err()
+                .to_string()
+        }
+
+        #[cfg(feature = "embedded-keys")]
+        async fn assert_compresses(ticket: WupTicketMode) {
+            let dir = tempfile::tempdir().unwrap();
+            let title = dir.path().join("title");
+            let plaintext = write_wup_cdn_title(&title, TITLE_ID, ticket, true);
+            let output = dir.path().join("out.wua");
+            compress_titles_async(
+                vec![TitleInput::auto(&title)],
+                output.clone(),
+                WupCompressOptions::default(),
+                &NoProgress,
+                CancelToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                read_archived(
+                    &output,
+                    &format!(
+                        "{TITLE_ID:016x}_v{}/content/hello.bin",
+                        crate::nintendo::wup::test_fixtures::TEST_TITLE_VERSION
+                    )
+                ),
+                plaintext
+            );
+        }
+
+        #[cfg(feature = "embedded-keys")]
+        #[tokio::test]
+        async fn a_folder_with_bare_tmd_and_cetk_compresses() {
+            assert_compresses(WupTicketMode::Ticket).await;
+        }
+
+        #[cfg(feature = "embedded-keys")]
+        #[tokio::test]
+        async fn a_ticketless_folder_under_the_derived_key_compresses() {
+            assert_compresses(WupTicketMode::NoTicketDerivedKey).await;
+        }
+
+        #[cfg(feature = "embedded-keys")]
+        #[test]
+        fn a_ticketless_folder_under_another_key_fails_naming_the_ticket() {
+            let error = compress_error(WupTicketMode::NoTicketOtherKey);
+            assert!(error.contains("ticket"), "{error}");
+        }
+
+        #[cfg(not(feature = "embedded-keys"))]
+        #[test]
+        fn a_ticketless_folder_without_embedded_keys_fails_naming_the_ticket() {
+            let error = compress_error(WupTicketMode::NoTicketOtherKey);
+            assert!(error.contains("ticket"), "{error}");
+        }
     }
 
     #[test]

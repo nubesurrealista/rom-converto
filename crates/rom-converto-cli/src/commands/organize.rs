@@ -30,13 +30,15 @@ pub struct OrganizeCommand {
     pub output_dir: Option<PathBuf>,
 
     /// Output path template applied per file. Tokens: {title}, {titleId}, {region}
-    /// (prefers the DAT region when matched), {console}, {serial}, {ext}, {basename},
-    /// {language}, {type}, {dat}, {game}, {input_dir}, and frontend directory tokens
-    /// {adam}, {batocera}, {crossmix}, {es}, {funkeyos}, {minui}, {mister}, {miyoocfw},
-    /// {onion}, {pocket}, {retrodeck}, {rocknix}, {romm}, {spruce}, {twmenu}.
-    /// Defaults to {console}/{basename}.{ext}. {title}, {titleId}, and {serial}
-    /// fall back to the input basename; the other tokens resolve to an empty
-    /// string when their value is unknown. Joined under --output-dir
+    /// (prefers the DAT region when matched), {console}, {serial}, {version},
+    /// {displayVersion}, {contentType}, {baseTitleId}, {disc}, {contentId}, {ext},
+    /// {basename}, {language}, {type}, {dat}, {game}, {input_dir}, and frontend
+    /// directory tokens {adam}, {batocera}, {crossmix}, {es}, {funkeyos}, {minui},
+    /// {mister}, {miyoocfw}, {onion}, {pocket}, {retrodeck}, {rocknix}, {romm},
+    /// {spruce}, {twmenu}. Defaults to {console}/{basename}.{ext}. {title},
+    /// {titleId}, and {serial} fall back to the input basename, {baseTitleId} to
+    /// {titleId}, and {displayVersion} to {version}; the other tokens resolve to
+    /// an empty string when their value is unknown. Joined under --output-dir
     #[arg(long = "output-template", value_name = "TEMPLATE")]
     pub output_template: Option<String>,
 
@@ -44,13 +46,33 @@ pub struct OrganizeCommand {
     #[arg(long, require_equals = true, default_missing_value = "true", num_args = 0..=1)]
     pub dat: Option<bool>,
 
-    /// Delete each source after it was organized successfully. Multi-entry archives, patch-only runs, and, with --verify-after, conversions whose format has no output check keep their sources. Under --on-conflict overwrite-invalid, an existing zip, copy, or hardlink that verifies valid counts as organized and its source is deleted. Bare flag or =true enables; =false disables, overriding the config
+    /// Delete each source after it was organized successfully. Multi-entry archives, patch-only runs, and, with --verify-after, conversions whose format has no output check keep their sources. Under --on-conflict overwrite-invalid, an existing archive, copy, or hardlink that verifies valid counts as organized and its source is deleted. Bare flag or =true enables; =false disables, overriding the config
     #[arg(long = "move", require_equals = true, default_missing_value = "true", num_args = 0..=1)]
     pub move_source: Option<bool>,
 
     /// Write .m3u playlists for multi-disc sets in the output folders. Bare flag or =true enables; =false disables, overriding the config
     #[arg(long, require_equals = true, default_missing_value = "true", num_args = 0..=1)]
     pub playlists: Option<bool>,
+
+    /// Pack each 3DS base game with its update and DLC into one Azahar bundle (.bcci for a cartridge base, .bcia for a CIA base, .bcxi for a CXI base) and merge newer updates and DLC into bundles already in the output. Bare flag or =true enables; =false disables, overriding the config
+    #[arg(long, require_equals = true, default_missing_value = "true", num_args = 0..=1)]
+    pub bundle: Option<bool>,
+
+    /// Copy Xbox full disc images as they are instead of trimming them to XISO. Bare flag or =true enables; =false disables, overriding the config
+    #[arg(long, require_equals = true, default_missing_value = "true", num_args = 0..=1)]
+    pub no_trim: Option<bool>,
+
+    /// Copy CHD v1-4, GameCube GCZ, and Wii GCZ or WIA images as they are instead of migrating them to CHD v5 or RVZ. Bare flag or =true enables; =false disables, overriding the config
+    #[arg(long, require_equals = true, default_missing_value = "true", num_args = 0..=1)]
+    pub no_migrate: Option<bool>,
+
+    /// Never decrypt: keep 3DS, PS3, and Wii U dumps encrypted. Wii U CDN titles and split .wud sets are skipped. Cannot be combined with --bundle. Bare flag or =true enables; =false disables, overriding the config
+    #[arg(long, require_equals = true, default_missing_value = "true", num_args = 0..=1)]
+    pub no_decrypt: Option<bool>,
+
+    /// Copy files in their current format instead of compressing them (NSP stays NSP, carts stay unzipped, a cue or gdi set is copied with its tracks renamed to match the sheet). Files inside archives are extracted and copied uncompressed. An encrypted 3DS ROM is only decrypted, a 3DS CDN title becomes a .cia, and Wii U CDN titles are skipped. Cannot be combined with --bundle. Bare flag or =true enables; =false disables, overriding the config
+    #[arg(long, require_equals = true, default_missing_value = "true", num_args = 0..=1)]
+    pub no_compress: Option<bool>,
 
     /// Maximum directory depth. 1 = top level only. Omit for unlimited
     #[arg(long = "max-depth", value_name = "N")]
@@ -63,11 +85,19 @@ pub struct OrganizeCommand {
     #[arg(long = "report", value_name = "FILE")]
     pub report: Option<PathBuf>,
 
-    /// Path to `prod.keys`. Defaults to `$HOME/.switch/prod.keys` on Linux/macOS or `%USERPROFILE%/.switch/prod.keys` on Windows, then the binary's own directory
+    /// Key file to use instead of searching for one: `prod.keys` for Switch inputs, or a console key file for other consoles. See docs/keys.md
     #[arg(long = "keys", value_name = "PRODKEYS")]
     pub keys: Option<PathBuf>,
 
-    /// Compress an encrypted ROM anyway, even though it barely compresses
+    /// Disc key file for PS3 and Wii U discs: a .dkey, a raw .key, or a disc key list such as ps3_disc.keys, wiiu_disc.keys or Cemu keys.txt. Only this file is used for every PS3 and Wii U disc in the run, and each disc takes the key from it that decrypts the disc. Optional: when omitted, each disc's key is searched. See docs/keys.md
+    #[arg(long = "key", value_name = "FILE")]
+    pub key: Option<PathBuf>,
+
+    /// 3DS seed database (seeddb.bin) to use instead of searching for one
+    #[arg(long, value_name = "FILE")]
+    pub seeddb: Option<PathBuf>,
+
+    /// Compress an encrypted 3DS ROM that cannot be decrypted (no 3DS keys) still encrypted instead of refusing it, even though it barely compresses
     #[arg(long = "allow-encrypted", default_value_t = false)]
     pub allow_encrypted: bool,
 
@@ -167,11 +197,15 @@ pub struct OrganizeCommand {
     #[arg(long, require_equals = true, default_missing_value = "true", num_args = 0..=1)]
     pub multi_disc_dirs: Option<bool>,
 
-    /// Zip archive format: torrentzip (default) or rvzstd
+    /// Archive format for cartridge and DS outputs: zip (default), 7z, tar, or tar.gz; an input archive in another format is repacked. Rar can be read but not written
+    #[arg(long, value_parser = ["zip", "7z", "tar", "tar.gz"])]
+    pub archive_format: Option<String>,
+
+    /// Zip archive format: torrentzip (default) or rvzstd. Applies only when the archive format is zip
     #[arg(long, value_parser = ["torrentzip", "rvzstd"])]
     pub zip_format: Option<String>,
 
-    /// Copy instead of zipping files whose planned .zip output path under --output-dir matches this glob; `*` stops at `/`, so a recursive match needs `**/`. An empty value (--zip-exclude=) overrides the config with no exclusion
+    /// Copy instead of archiving files whose planned archive path (any extension, for example **/*.7z) under --output-dir matches this glob; `*` stops at `/`, so a recursive match needs `**/`. An empty value (--zip-exclude=) overrides the config with no exclusion
     #[arg(long, value_name = "GLOB")]
     pub zip_exclude: Option<String>,
 
@@ -191,7 +225,7 @@ pub struct OrganizeCommand {
     #[arg(long, require_equals = true, default_missing_value = "true", num_args = 0..=1)]
     pub trim_add_padding: Option<bool>,
 
-    /// Apply a patch (.aps, .bps, .ebp, .ips, .ips32, .ppf, .rup, .ups, or .vcdiff/.xdelta (VCDIFF)) from this file or directory, matched to inputs by CRC32. BPS and UPS carry the source CRC32; every other format pairs through the CRC32 in the patch file name: [XXXXXXXX], (XXXXXXXX), 0xXXXXXXXX, or a bare 8-hex run containing a letter A-F. The APS declared size and the .rup source and target MD5 are checked when the patch is applied. Repeatable
+    /// Apply a patch (.aps, .bps, .ebp, .ips, .ips32, .ppf, .rup, .ups, or .vcdiff/.xdelta/.xdelta3/.xd3 (VCDIFF)) from this file or directory, matched to inputs by CRC32. BPS and UPS carry the source CRC32; every other format pairs through the CRC32 in the patch file name: [XXXXXXXX], (XXXXXXXX), 0xXXXXXXXX, or a bare 8-hex run containing a letter A-F. The APS declared size and the .rup source and target MD5 are checked when the patch is applied. Repeatable
     #[arg(long, value_name = "PATH", action = clap::ArgAction::Append)]
     pub patch: Option<Vec<PathBuf>>,
 
@@ -215,7 +249,7 @@ pub struct OrganizeCommand {
     #[arg(long, value_parser = ["never", "auto", "always"])]
     pub move_delete_dirs: Option<String>,
 
-    /// Re-verify each written zip, copy, or converted output after writing it (size and CRC32 for zips and copies plus TorrentZip or RVZSTD structure for zips; the format's own verify for conversions). A zip, copy, or conversion whose post-write verification fails fails its row, and conversions whose format has no output check (3DS, Wii U, Xbox, Xbox 360, and PS3) fail as unverified and keep their source
+    /// Re-verify each written archive, copy, or converted output after writing it (size and CRC32 for archives and copies plus TorrentZip or RVZSTD structure for zips; the format's own verify for conversions). An archive, copy, or conversion whose post-write verification fails fails its row, and conversions whose format has no output check (3DS, Wii U, Xbox, Xbox 360, and PS3) fail as unverified and keep their source
     #[arg(long, default_value_t = false)]
     pub verify_after: bool,
 }
@@ -241,6 +275,11 @@ impl OrganizeCommand {
             dat: self.dat,
             move_source: self.move_source,
             playlists: self.playlists,
+            bundle: self.bundle,
+            no_trim: self.no_trim,
+            no_migrate: self.no_migrate,
+            no_decrypt: self.no_decrypt,
+            no_compress: self.no_compress,
             allow_encrypted: self.allow_encrypted.then_some(true),
             input_exclude: explicit_empty(self.input_exclude.clone()),
             filter_regex: explicit_empty(self.filter_regex.clone()),
@@ -265,6 +304,7 @@ impl OrganizeCommand {
             dir_letter_limit: self.dir_letter_limit,
             dir_letter_group: self.dir_letter_group,
             multi_disc_dirs: self.multi_disc_dirs,
+            archive_format: self.archive_format.clone(),
             zip_format: self.zip_format.clone(),
             zip_exclude: self.zip_exclude.clone(),
             link_mode: self.link_mode.clone(),
@@ -312,6 +352,8 @@ fn effective_options(
         .to_string(),
     );
     options.keys = cmd.keys.clone();
+    options.key = cmd.key.clone();
+    options.seeddb = cmd.seeddb.clone();
     options.api_base = cmd
         .api_base
         .clone()
@@ -485,6 +527,11 @@ mod tests {
         assert_eq!(options.dat, None);
         assert_eq!(options.move_source, None);
         assert_eq!(options.playlists, None);
+        assert_eq!(options.bundle, None);
+        assert_eq!(options.no_trim, None);
+        assert_eq!(options.no_migrate, None);
+        assert_eq!(options.no_decrypt, None);
+        assert_eq!(options.no_compress, None);
         assert_eq!(options.only_retail, None);
         assert_eq!(options.single, None);
         assert_eq!(options.prefer_verified, None);
@@ -581,6 +628,11 @@ mod tests {
             only_retail: Some(flag),
             only_type: Some(vec!["bios".to_string()]),
             playlists: Some(flag),
+            bundle: Some(flag),
+            no_trim: Some(flag),
+            no_migrate: Some(flag),
+            no_decrypt: Some(flag),
+            no_compress: Some(flag),
             prefer_filename_regex: Some(vec!["Other".to_string()]),
             prefer_game_regex: Some(vec!["Other".to_string()]),
             prefer_good: Some(flag),
@@ -595,6 +647,7 @@ mod tests {
             symlink_relative: Some(flag),
             trim_add_padding: Some(flag),
             zip_exclude: Some("**/*.gba".to_string()),
+            archive_format: Some("tar".to_string()),
             zip_format: Some("rvzstd".to_string()),
             link_mode: Some("symlink".to_string()),
             move_delete_dirs: Some("always".to_string()),
@@ -603,8 +656,10 @@ mod tests {
         };
 
         for (entry, flag) in [("default", true), ("on", false), ("symlink", true)] {
-            let mut hostile_effective = crate::config::Effective::default();
-            hostile_effective.organize = hostile(flag);
+            let mut hostile_effective = crate::config::Effective {
+                organize: hostile(flag),
+                ..Default::default()
+            };
             hostile_effective.dat.api_base = Some("https://hostile.example/api".to_string());
             let echo = fixture[entry]["echo"].as_str().expect("echo is a string");
             let payload = fixture[entry]["options"].clone();
@@ -675,6 +730,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn no_trim_and_no_migrate_take_explicit_values_over_the_config() {
+        use rom_converto_lib::config::OrganizeDefaults;
+        use rom_converto_lib::runner::defaults::apply_organize_defaults;
+
+        let bare = parse(&["bin", "organize", "./library", "--no-trim"]);
+        assert_eq!(bare.spelled_options().no_trim, Some(true));
+        let off = parse(&["bin", "organize", "./library", "--no-trim=false"]);
+        assert_eq!(off.spelled_options().no_trim, Some(false));
+
+        let config = OrganizeDefaults {
+            no_migrate: Some(true),
+            ..Default::default()
+        };
+        let mut options = parse(&["bin", "organize", "./library"]).spelled_options();
+        apply_organize_defaults(&mut options, None, Some(&config));
+        assert_eq!(options.no_migrate, Some(true));
+        let mut options =
+            parse(&["bin", "organize", "./library", "--no-migrate=false"]).spelled_options();
+        apply_organize_defaults(&mut options, None, Some(&config));
+        assert_eq!(options.no_migrate, Some(false));
+    }
+
+    #[test]
+    fn no_decrypt_takes_explicit_values_over_the_config() {
+        use rom_converto_lib::config::OrganizeDefaults;
+        use rom_converto_lib::runner::defaults::apply_organize_defaults;
+
+        let bare = parse(&["bin", "organize", "./library", "--no-decrypt"]);
+        assert_eq!(bare.spelled_options().no_decrypt, Some(true));
+
+        let config = OrganizeDefaults {
+            no_decrypt: Some(true),
+            ..Default::default()
+        };
+        let mut options = parse(&["bin", "organize", "./library"]).spelled_options();
+        apply_organize_defaults(&mut options, None, Some(&config));
+        assert_eq!(options.no_decrypt, Some(true));
+        let mut options =
+            parse(&["bin", "organize", "./library", "--no-decrypt=false"]).spelled_options();
+        apply_organize_defaults(&mut options, None, Some(&config));
+        assert_eq!(options.no_decrypt, Some(false));
+    }
+
+    #[test]
+    fn no_compress_takes_explicit_values_over_the_config() {
+        use rom_converto_lib::config::OrganizeDefaults;
+        use rom_converto_lib::runner::defaults::apply_organize_defaults;
+
+        let bare = parse(&["bin", "organize", "./library", "--no-compress"]);
+        assert_eq!(bare.spelled_options().no_compress, Some(true));
+
+        let config = OrganizeDefaults {
+            no_compress: Some(true),
+            ..Default::default()
+        };
+        let mut options = parse(&["bin", "organize", "./library"]).spelled_options();
+        apply_organize_defaults(&mut options, None, Some(&config));
+        assert_eq!(options.no_compress, Some(true));
+        let mut options =
+            parse(&["bin", "organize", "./library", "--no-compress=false"]).spelled_options();
+        apply_organize_defaults(&mut options, None, Some(&config));
+        assert_eq!(options.no_compress, Some(false));
     }
 
     #[test]

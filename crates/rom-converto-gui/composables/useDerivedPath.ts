@@ -19,9 +19,9 @@ const DECOMPRESS_MAP: Record<string, string> = {
 // ("10.000 Bullets (Europe)", "Super Mario Bros. U").
 const IMAGE_EXTS = new Set([
   "3ds", "3dsx", "bcia", "bcci", "bcxi", "bin", "cci", "chd", "cia", "cso",
-  "cue", "cxi", "dax", "gcm", "gcz", "gdi", "iso", "nds", "nsp", "nsz", "pbp",
-  "pkg", "rvz", "wbfs", "wia", "wua", "wud", "wux", "xci", "xcz", "xiso", "z3ds",
-  "z3dsx", "zar", "zcia", "zcci", "zcxi", "zso",
+  "cue", "cxi", "dax", "gcm", "gcz", "gdi", "iso", "m3u", "nds", "nsp", "nsz",
+  "pbp", "pkg", "rvz", "wbfs", "wia", "wua", "wud", "wux", "xci", "xcz", "xiso",
+  "z3ds", "z3dsx", "zar", "zcia", "zcci", "zcxi", "zso",
 ]);
 
 function getExt(path: string): string {
@@ -143,26 +143,37 @@ export function deriveMergedCuePath(input: string): string {
   return `${stem} (merged).cue`;
 }
 
+export function derivePatchedPath(input: string, patchFile: string): string {
+  if (!patchFile || hasArchiveExt(input)) return "";
+  const inputName = basename(input);
+  const patchName = basename(patchFile);
+  const patchDot = patchName.lastIndexOf(".");
+  const stem = patchDot > 0 ? patchName.slice(0, patchDot) : patchName;
+  const inputDot = inputName.lastIndexOf(".");
+  const ext = inputDot > 0 ? inputName.slice(inputDot + 1) : "";
+  const suffix = ext ? `.${ext}` : "";
+  let name = `${stem}${suffix}`;
+  if (name.toLowerCase() === inputName.toLowerCase()) name = `${stem} (patched)${suffix}`;
+  return withOutputDir(name, dirName(input));
+}
+
 export function deriveCsoPath(input: string, format: "cso" | "zso"): string {
   return replaceExt(stripArchiveExt(input), format);
 }
 
 export function deriveRvzPath(input: string): string {
-  input = stripArchiveExt(input);
-  // NKit double extensions collapse: game.nkit.iso -> game.rvz.
-  const lower = input.toLowerCase();
-  if (lower.endsWith(".nkit.iso") || lower.endsWith(".nkit.gcz")) {
-    return `${input.slice(0, -9)}.rvz`;
-  }
-  return replaceExt(input, "rvz");
+  return deriveDiscPath(input, "rvz");
 }
 
 export function deriveDiscIsoPath(input: string): string {
-  return replaceExt(stripArchiveExt(input), "iso");
+  return deriveDiscPath(input, "iso");
 }
 
-export function deriveDiscPath(input: string, format: "iso" | "wbfs"): string {
-  return replaceExt(stripArchiveExt(input), format);
+export function deriveDiscPath(input: string, format: "iso" | "wbfs" | "gcz" | "wia" | "rvz"): string {
+  // Same rule as the runner: only the .nkit.iso and .nkit.gcz double extensions collapse.
+  const base = stripArchiveExt(input);
+  const stem = /\.nkit\.(iso|gcz)$/i.test(base) ? stemOf(base).slice(0, -5) : stemOf(base);
+  return `${stem}.${format}`;
 }
 
 export function deriveNszPath(input: string): string {
@@ -236,6 +247,12 @@ export function deriveNxSplitDir(input: string): string {
   return `${stemOf(stripArchiveExt(input))}_split`;
 }
 
+// Mirrors `rom-converto nx extract`'s default output directory: the first
+// input's stem, beside it.
+export function deriveNxExtractDir(input: string): string {
+  return stemOf(stripArchiveExt(input));
+}
+
 // Mirrors `rom-converto ctr bundle`'s default output: named after the main
 // member (bcci for 3ds/cci/zcci, bcxi for cxi/zcxi), else after the first
 // input with bcia when only CIA members are staged.
@@ -268,4 +285,10 @@ export function deriveExtractDir(input: string): string {
 // rather than a single output file.
 export function deriveGodDir(input: string): string {
   return `${stemOf(stripArchiveExt(input))}_god`;
+}
+
+// PS1 disc image -> EBOOT conversion writes one game folder per EBOOT into a
+// sibling directory, matching the runner's default.
+export function derivePbpDir(input: string): string {
+  return `${stemOf(stripArchiveExt(input))}_psp`;
 }

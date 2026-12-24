@@ -5,6 +5,14 @@ export default defineNuxtConfig({
 	telemetry: false,
 	modules: ["@pinia/nuxt"],
 	components: [{ path: "~/components", pathPrefix: false }],
+	hooks: {
+		// Nuxt scans types/ for auto-imports, but the generated bindings are imported
+		// explicitly and share names with types declared in stores.
+		"imports:dirs"(dirs) {
+			const types = dirs.findIndex((dir) => dir.endsWith("/types") && !dir.endsWith("/shared/types"));
+			if (types !== -1) dirs.splice(types, 1);
+		},
+	},
 	app: {
 		head: {
 			link: [{ rel: "icon", type: "image/png", href: "/logo.png" }],
@@ -25,6 +33,18 @@ export default defineNuxtConfig({
 		},
 	},
 	vite: {
+		plugins: [
+			{
+				// Nuxt 4 still sets css.devSourcemap, which Vite 8.4 deprecated for dev.sourcemap.css.
+				name: "css-dev-sourcemap",
+				config(config) {
+					const css = config.css?.devSourcemap;
+					if (css === undefined) return;
+					delete config.css!.devSourcemap;
+					return { dev: { sourcemap: { css } } };
+				},
+			},
+		],
 		clearScreen: false,
 		server: {
 			strictPort: true,

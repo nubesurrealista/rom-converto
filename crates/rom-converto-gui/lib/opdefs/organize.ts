@@ -27,7 +27,7 @@ const fields: FieldDef[] = [
 		label: "Layout",
 		placeholder: OUTPUT_TEMPLATE_DEFAULT,
 		hint: "Blank uses the config file's layout.",
-		tooltip: "Path layout under the output directory. Tokens: {console} {title} {titleId} {region} {serial} {basename} {ext} {language} {type} {dat} {game} {input_dir}, plus frontend tokens {adam} {batocera} {crossmix} {es} {funkeyos} {minui} {mister} {miyoocfw} {onion} {pocket} {retrodeck} {rocknix} {romm} {spruce} {twmenu}.",
+		tooltip: "Path layout under the output directory. Tokens: {console} {title} {titleId} {region} {serial} {version} {displayVersion} {contentType} {baseTitleId} {disc} {contentId} {basename} {ext} {language} {type} {dat} {game} {input_dir}, plus frontend tokens {adam} {batocera} {crossmix} {es} {funkeyos} {minui} {mister} {miyoocfw} {onion} {pocket} {retrodeck} {rocknix} {romm} {spruce} {twmenu}.",
 	},
 	{
 		kind: "toggle",
@@ -40,7 +40,7 @@ const fields: FieldDef[] = [
 		kind: "toggle",
 		key: "moveSource",
 		label: "Move files (delete sources after success)",
-		tooltip: "Deletes each source file after its organized copy was written successfully. Skipped or failed files keep their sources, and so do multi-entry archives (only single-entry archives are released), patch-only runs, and, with Verify-after on, conversions whose format has no output check. The exception: an existing zip, copy, or hardlink (never a symlink) that verifies valid under Overwrite if invalid counts as written and its source is deleted.",
+		tooltip: "Deletes each source file after its organized copy was written successfully. Skipped or failed files keep their sources, and so do multi-entry archives (only single-entry archives and archives holding exactly one 3DS CDN title are released), patch-only runs, and, with Verify-after on, conversions whose format has no output check. The exception: an existing archive, copy, or hardlink (never a symlink) that verifies valid under Overwrite if invalid counts as written and its source is deleted.",
 	},
 	{
 		kind: "toggle",
@@ -52,7 +52,46 @@ const fields: FieldDef[] = [
 		kind: "toggle",
 		key: "allowEncrypted",
 		label: "Compress encrypted 3DS ROMs",
-		tooltip: "Compresses encrypted 3DS ROMs directly instead of requiring decrypted dumps.",
+		tooltip:
+			"Encrypted 3DS ROMs are decrypted before compressing when 3DS keys are available. With this on, a ROM that cannot be decrypted is compressed still encrypted instead of being refused.",
+	},
+	{
+		kind: "toggle",
+		key: "bundle",
+		label: "Bundle 3DS updates and DLC",
+		disabled: (s) => !!s.noDecrypt || !!s.noCompress,
+		note: (s) =>
+			(!!s.noDecrypt && "Bundles need decrypted members. Turn off “Keep 3DS, PS3, and Wii U dumps encrypted” first.") ||
+			(!!s.noCompress && "Bundles need compressed members. Turn off “Keep files in their current format” first."),
+		tooltip:
+			"Packs each 3DS base game with its newest update and DLC into one bundle that Azahar loads: .bcci for a cartridge base, .bcia for a CIA base, .bcxi for a CXI base. A newer update or DLC is merged into a bundle already in the output.",
+	},
+	{
+		kind: "toggle",
+		key: "noTrim",
+		label: "Keep Xbox disc images untrimmed",
+		tooltip: "Copies Xbox full disc images as they are instead of trimming them to XISO.",
+	},
+	{
+		kind: "toggle",
+		key: "noMigrate",
+		label: "Keep old CHD, GCZ, and WIA files as they are",
+		tooltip:
+			"Copies CHD v1-4, GameCube GCZ, and Wii GCZ or WIA images as they are instead of migrating them to CHD v5 or RVZ.",
+	},
+	{
+		kind: "toggle",
+		key: "noDecrypt",
+		label: "Keep 3DS, PS3, and Wii U dumps encrypted",
+		tooltip:
+			"Never decrypts: encrypted 3DS ROMs are compressed as they are, 3DS CDN titles become encrypted .cia files, and encrypted PS3 ISOs and Wii U .wud or .wux images are copied. Wii U CDN titles and split .wud sets are skipped. Bundling 3DS updates and DLC is off while this is on.",
+	},
+	{
+		kind: "toggle",
+		key: "noCompress",
+		label: "Keep files in their current format",
+		tooltip:
+			"Copies files as they are instead of compressing them: NSP stays NSP, cartridge ROMs stay unzipped, Wii U .wud or .wux images are copied, and cue or gdi sets are copied with their tracks renamed to match the sheet. Files inside archives are extracted and copied uncompressed. Encrypted 3DS ROMs are only decrypted, and 3DS CDN titles become .cia files. Wii U CDN titles and split .wud sets are skipped. Bundling 3DS updates and DLC is off while this is on.",
 	},
 	{
 		kind: "number",
@@ -294,7 +333,22 @@ const fields: FieldDef[] = [
 		tooltip:
 			"Places every multi-disc set in its own folder named after the game. With playlists on, the .m3u is written inside that folder.",
 	},
-
+	{
+		kind: "segmented",
+		key: "archiveFormat",
+		section: "Zip, links, and output layout",
+		label: "Archive format",
+		options: [
+			{ label: "Config default", value: "" },
+			{ label: "Zip", value: "zip" },
+			{ label: "7z", value: "7z" },
+			{ label: "tar", value: "tar" },
+			{ label: "tar.gz", value: "tar.gz" },
+		],
+		hint: "Config default (zip when unset) follows the config file. Sets the archive format for cartridge ROMs and Nintendo DS. Input archives in another format are repacked.",
+		tooltip:
+			"Archive format for the outputs organize archives: cartridge ROMs and Nintendo DS. An input archive in a different format is repacked; rar can be read but not written. 7z uses LZMA2, tar stores the ROM uncompressed, tar.gz uses gzip. Config default follows the config file (zip when unset).",
+	},
 	{
 		kind: "segmented",
 		key: "zipFormat",
@@ -305,9 +359,9 @@ const fields: FieldDef[] = [
 			{ label: "TorrentZip", value: "torrentzip" },
 			{ label: "RVZSTD", value: "rvzstd" },
 		],
-		hint: "Config default (TorrentZip when unset) follows the config file. TorrentZip writes deterministic zips; RVZSTD writes a zstd-compressed structured zip.",
+		hint: "Applies to zip output only. Config default (TorrentZip when unset) follows the config file. TorrentZip writes deterministic zips; RVZSTD writes a zstd-compressed structured zip.",
 		tooltip:
-			"TorrentZip is the torrent-standard deterministic zip. RVZSTD is a zstd-compressed structured zip: smaller, but far fewer tools read it. Not the RVZ disc format. Config default follows the config file (TorrentZip when unset).",
+			"Applies to zip output only. TorrentZip is the torrent-standard deterministic zip. RVZSTD is a zstd-compressed structured zip: smaller, but far fewer tools read it. Not the RVZ disc format. Config default follows the config file (TorrentZip when unset).",
 	},
 	{
 		kind: "text",
@@ -316,7 +370,7 @@ const fields: FieldDef[] = [
 		label: "Don't zip matching",
 		placeholder: "NDS/**",
 		tooltip:
-			"Glob matched against the planned .zip output path (for example 'NDS/Game.zip'); matching files are placed as a plain copy (or a link when a link mode is set) instead of zipped. `*` stops at `/`, so a recursive match needs `**/`.",
+			"Glob matched against the planned archive path, whatever its extension (for example 'NDS/Game.zip' or '**/*.7z'); matching files are placed as a plain copy (or a link when a link mode is set) instead of zipped. `*` stops at `/`, so a recursive match needs `**/`.",
 	},
 
 	{
@@ -368,7 +422,7 @@ const fields: FieldDef[] = [
 		placeholder: "~/patches, one path per line",
 		multiline: true,
 		tooltip:
-			"Patch files or folders, one per line (.aps, .bps, .ebp, .ips, .ips32, .ppf, .rup, .ups, or .vcdiff/.xdelta (VCDIFF)). BPS and UPS carry the source CRC32; every other format pairs through the CRC32 in the patch file name: [XXXXXXXX], (XXXXXXXX), 0xXXXXXXXX, or a bare 8-hex run containing a letter A-F. The APS declared size and the .rup source and target MD5 are checked when the patch is applied.",
+			"Patch files or folders, one per line (.aps, .bps, .ebp, .ips, .ips32, .ppf, .rup, .ups, or .vcdiff/.xdelta/.xdelta3/.xd3 (VCDIFF)). BPS and UPS carry the source CRC32; every other format pairs through the CRC32 in the patch file name: [XXXXXXXX], (XXXXXXXX), 0xXXXXXXXX, or a bare 8-hex run containing a letter A-F. The APS declared size and the .rup source and target MD5 are checked when the patch is applied.",
 	},
 	{
 		kind: "toggle",
@@ -465,7 +519,7 @@ export const organizeOps: OpDef[] = [
 		showVerify: true,
 		verifyLabel: "Verify after organize",
 		verifyTooltip:
-			"Re-verifies each written zip, copy, or converted output right after writing it: size and CRC32 for zips and copies plus TorrentZip or RVZSTD structure for zips, and the format's own verify for conversions. A failed check fails that item. Conversions whose format has no output check (3DS, Wii U, Xbox, Xbox 360, PS3) fail as unverified and keep their source.",
+			"Re-verifies each written archive, copy, or converted output right after writing it: size and CRC32 for archives and copies plus TorrentZip or RVZSTD structure for zips, and the format's own verify for conversions. A failed check fails that item. Conversions whose format has no output check (3DS, Wii U, Xbox, Xbox 360, PS3) fail as unverified and keep their source.",
 		showDryRun: true,
 		actionNote: "Runs in the global queue. Rows appear below as they stream in.",
 		buildArgs: (store, item, taskId) =>
@@ -487,6 +541,13 @@ export const organizeOps: OpDef[] = [
 					move_source: store.moveSource,
 					playlists: store.playlists,
 					multi_disc_dirs: store.multiDiscDirs,
+					// Bundles need decrypted, compressed members, so no_decrypt and
+					// no_compress gate bundle off.
+					bundle: store.bundle && !store.noDecrypt && !store.noCompress,
+					no_trim: store.noTrim,
+					no_migrate: store.noMigrate,
+					no_decrypt: store.noDecrypt,
+					no_compress: store.noCompress,
 					allow_encrypted: store.allowEncrypted,
 					max_depth: store.maxDepth ?? undefined,
 					keys: store.keys || null,
@@ -524,6 +585,7 @@ export const organizeOps: OpDef[] = [
 					dir_letter_count: store.dirLetter ? (store.dirLetterCount ?? 1) : undefined,
 					dir_letter_limit: store.dirLetter ? (store.dirLetterLimit ?? undefined) : undefined,
 					dir_letter_group: store.dirLetter && store.dirLetterGroup,
+					archive_format: store.archiveFormat || undefined,
 					zip_format: store.zipFormat || undefined,
 					zip_exclude: store.zipExclude.trim(),
 					link_mode: store.linkMode || undefined,

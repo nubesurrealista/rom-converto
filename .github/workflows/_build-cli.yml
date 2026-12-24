@@ -8,6 +8,15 @@ on:
         required: false
         type: string
         default: ""
+      release:
+        description: "Format the binary version as a release instead of dev-<hash>."
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      version:
+        description: "Workspace package version that was built."
+        value: ${{ jobs.build.outputs.version }}
   workflow_dispatch:
     inputs:
       ref:
@@ -15,6 +24,11 @@ on:
         required: false
         type: string
         default: ""
+      release:
+        description: "Format the binary version as a release instead of dev-<hash>."
+        required: false
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -22,39 +36,39 @@ env:
 
 jobs:
   build:
-    name: CLI - ${{ matrix.classifier }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-22.04
-            target: armv7-unknown-linux-musleabihf
-            classifier: linux-armv7-musl
-            force_cross: true
-
-    runs-on: ${{ matrix.os }}
-
+    name: CLI - linux-armv7-musl
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    env:
+      ROM_CONVERTO_RELEASE: ${{ inputs.release && '1' || '' }}
     steps:
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || github.ref }}
 
+      - name: Read workspace version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\([^"]*\)"$/\1/p' Cargo.toml)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - name: Build release binary
         uses: houseabsolute/actions-rust-cross@21b0f18dc621b25bfae556ff2791fca4173121e8 # v1.0.8
         with:
           command: build
-          target: ${{ matrix.target }}
+          target: armv7-unknown-linux-musleabihf
           args: "--locked --release -p rom-converto-cli"
           strip: true
-          force-use-cross: ${{ matrix.force_cross }}
+          force-use-cross: true
           # Keep in sync with the image digests in Cross.toml.
           cross-version: v0.2.5
-          # Release builds run on main, whose cache scope is separate and
-          # evicted between releases; skip the cache there.
           use-rust-cache: true
-          # The FFI build reads this cache (same job id and key) and never
-          # saves. Cross.toml is hashed so an image bump starts a fresh cache.
+          # Cross.toml is hashed so an image bump starts a fresh cache.
           rust-cache-parameters: '{"key":"build-${{ hashFiles(''Cross.toml'') }}","save-if":"${{ github.event_name != ''pull_request'' }}"}'
 
       - name: Package executable
@@ -62,26 +76,23 @@ jobs:
         run: |
           set -euo pipefail
 
-          exe=""
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            exe=".exe"
-          fi
-
-          src="target/${{ matrix.target }}/release/rom-converto${exe}"
-          dst="artifact/rom-converto-cli-${{ matrix.classifier }}${exe}"
+          src="target/armv7-unknown-linux-musleabihf/release/rom-converto"
+          name="rom-converto-cli-linux-armv7-musl"
+          dst="artifact/$name"
 
           mkdir -p artifact
           cp "$src" "$dst"
+          chmod 0755 "$dst"
 
           sha_cmd="sha256sum"
           if ! command -v sha256sum >/dev/null 2>&1; then
             sha_cmd="shasum -a 256"
           fi
-          (cd artifact && $sha_cmd "$(basename "$dst")" > "$(basename "$dst").sha256")
+          (cd artifact && $sha_cmd "$name" > "$name.sha256")
 
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rom-converto-cli-${{ matrix.classifier }}
+          name: rom-converto-cli-linux-armv7-musl
           path: artifact/
           if-no-files-found: error

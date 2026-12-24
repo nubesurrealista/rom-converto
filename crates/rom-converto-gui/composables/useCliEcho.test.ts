@@ -1,6 +1,9 @@
 import { describe, expect, it, beforeEach } from "vitest";
+import { createPinia, setActivePinia } from "pinia";
 import { buildCliCommand, setWindowsQuoting } from "./useCliEcho";
-import { runArgs } from "../lib/opdefs/types";
+import { compressOps } from "../lib/opdefs/compress";
+import { runArgs, type StagedItem } from "../lib/opdefs/types";
+import { useCtrCompressStore } from "../stores/ctr-compress";
 
 // The POSIX-quote expectations below must not depend on the host OS.
 beforeEach(() => setWindowsQuoting(false));
@@ -21,9 +24,42 @@ describe("buildCliCommand", () => {
     expect(buildCliCommand(payload)).toBe("rom-converto nx merge a.nsp b.nsp --output merged.nsp");
   });
 
+  it("echoes nx extract with inputs, a part flag and the output directory", () => {
+    const payload = runArgs("nx.extract", "a.nsp", "dir", { inputs: ["a.nsp", "b.nsp"], romfs: true }, false, "t2x");
+    expect(buildCliCommand(payload)).toBe("rom-converto nx extract a.nsp b.nsp --output-dir dir --romfs");
+  });
+
+  it("echoes the patch file between the ROM and output positionals", () => {
+    const payload = runArgs(
+      "patch.apply",
+      "/r/Game.sfc",
+      "/r/Hack v1.2.sfc",
+      { patch_file: "/p/Hack v1.2.bps", on_conflict: "overwrite" },
+      false,
+      "t3patch",
+    );
+    expect(buildCliCommand(payload)).toBe(
+      "rom-converto patch apply /r/Game.sfc '/p/Hack v1.2.bps' '/r/Hack v1.2.sfc' --on-conflict overwrite",
+    );
+  });
+
   it("routes an output_dir-kind op's output through --output-dir", () => {
     const payload = runArgs("nx.split", "merged.nsp", "out", {}, false, "t3b");
     expect(buildCliCommand(payload)).toBe("rom-converto nx split merged.nsp --output-dir out");
+  });
+
+  it("echoes nx decrypt-firmware with the output left to the runner", () => {
+    const payload = runArgs(
+      "nx.decrypt_firmware",
+      "Firmware 23.0.1",
+      null,
+      { keys: "/k/prod.keys", output_dir: "/out", on_conflict: "overwrite" },
+      false,
+      "t3fw",
+    );
+    expect(buildCliCommand(payload)).toBe(
+      "rom-converto nx decrypt-firmware 'Firmware 23.0.1' --keys /k/prod.keys --on-conflict overwrite --output-dir /out",
+    );
   });
 
   it("routes an output_flag-kind op's output through --output", () => {
@@ -41,6 +77,23 @@ describe("buildCliCommand", () => {
   it("suppresses the positional output when an output template is set", () => {
     const payload = runArgs("chd.compress", "a.iso", "a.chd", { output_template: "{title}.chd" }, false, "t6");
     expect(buildCliCommand(payload)).toBe("rom-converto chd compress a.iso --output-template '{title}.chd'");
+  });
+
+  it("echoes the PS3 decrypt toggle of chd compress", () => {
+    const on = runArgs("chd.compress", "a.iso", "a.chd", { decrypt: true }, false, "t7d");
+    const off = runArgs("chd.compress", "a.iso", "a.chd", { decrypt: false }, false, "t7e");
+    expect(buildCliCommand(on)).toBe("rom-converto chd compress a.iso a.chd --decrypt");
+    expect(buildCliCommand(off)).toBe("rom-converto chd compress a.iso a.chd");
+  });
+
+  it("echoes the Decrypt toggle of ctr compress from its store", () => {
+    setActivePinia(createPinia());
+    const def = compressOps.find((d) => d.storeId === "ctr-compress")!;
+    const store = useCtrCompressStore();
+    const item: StagedItem = { id: "t7f", path: "/roms/game.cia", name: "game.cia", size: 1024, outExt: "zcia" };
+    expect(buildCliCommand(def.buildArgs(store, item, "t7f"))).not.toContain("--decrypt");
+    store.decrypt = true;
+    expect(buildCliCommand(def.buildArgs(store, item, "t7f"))).toContain("--decrypt");
   });
 
   it("emits a bool-kind flag only when true", () => {
@@ -127,6 +180,13 @@ describe("buildCliCommand", () => {
       "t10",
     );
     expect(buildCliCommand(payload)).toBe("rom-converto wup compress a.wud b.app --output out.wua --level 6");
+  });
+
+  it("echoes --verify-after on a conversion only together with --delete-source", () => {
+    const alone = runArgs("chd.compress", "game.iso", "game.chd", { verify_after: true }, false, "t12");
+    expect(buildCliCommand(alone)).toBe("rom-converto chd compress game.iso game.chd");
+    const gated = runArgs("chd.compress", "game.iso", "game.chd", { verify_after: true, delete_source: true }, false, "t13");
+    expect(buildCliCommand(gated)).toBe("rom-converto chd compress game.iso game.chd --delete-source --verify-after");
   });
 
   it("returns an empty string for a payload without a request", () => {

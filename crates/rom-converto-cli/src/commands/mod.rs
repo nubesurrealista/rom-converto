@@ -7,19 +7,23 @@ use crate::commands::dat::DatCommands;
 use crate::commands::dol::DolCommands;
 use crate::commands::hash::HashCommand;
 use crate::commands::info_command::InfoCommand;
-use crate::commands::misc::CapabilitiesCommand;
+use crate::commands::misc::{CapabilitiesCommand, SelfUpdateCommand};
 use crate::commands::ntr::NtrCommands;
 use crate::commands::nx::NxCommands;
+use crate::commands::nx2::Nx2Commands;
 use crate::commands::organize::OrganizeCommand;
+use crate::commands::patch::PatchCommands;
 use crate::commands::playlist::PlaylistCommand;
 use crate::commands::ps3::Ps3Commands;
 use crate::commands::psp::PspCommands;
+use crate::commands::psx::PsxCommands;
 use crate::commands::rvl::RvlCommands;
 use crate::commands::vita::VitaCommands;
 use crate::commands::wup::WupCommands;
 use crate::commands::xbox::XboxCommands;
 use crate::commands::xenon::XenonCommands;
 use clap::{Args, Parser, Subcommand};
+use rom_converto_lib::runner::models::RunOptions;
 use rom_converto_lib::util::ConflictPolicy;
 use std::path::PathBuf;
 
@@ -35,10 +39,13 @@ pub mod info_command;
 pub mod misc;
 pub mod ntr;
 pub mod nx;
+pub mod nx2;
 pub mod organize;
+pub mod patch;
 pub mod playlist;
 pub mod ps3;
 pub mod psp;
+pub mod psx;
 pub mod rvl;
 pub mod support;
 pub mod vita;
@@ -53,7 +60,7 @@ pub mod xenon;
 	author,                   // pulls env!("CARGO_PKG_AUTHORS")
 	version = env!("ROM_CONVERTO_DISPLAY_VERSION"),
 	about,                    // doc-comment or Cargo.toml description
-	long_about = "Encrypt, decrypt, compress, convert, and verify ROMs and disc images\n\nEach top-level command is a console/format family (ctr, dol, rvl, wup, nx, chd, cso, cue, ps3, psp, vita, ntr, xbox, xenon); each has operations like compress, decompress, verify and info. Output is auto-derived from the input unless you pass an explicit OUTPUT, -o/--output, or --output-dir. Pass -R/--recursive to process every matching file in a directory.",
+	long_about = "Encrypt, decrypt, compress, convert, and verify ROMs and disc images\n\nEach top-level command is a console/format family (ctr, dol, rvl, wup, nx, nx2, chd, cso, cue, ps3, psp, psx, vita, ntr, xbox, xenon, patch); each has operations like compress, decompress, verify and info. Output is auto-derived from the input unless you pass an explicit OUTPUT, -o/--output, or --output-dir. Pass -R/--recursive to process every matching file in a directory.",
 	help_template = "\
 {before-help}{name} {version}\n\
 {about-with-newline}\n\
@@ -73,6 +80,10 @@ pub struct Cli {
     /// Increase verbosity (-v debug, -vv trace, -vvv trace + dependencies)
     #[arg(short = 'v', long, global = true, action = clap::ArgAction::Count)]
     pub verbose: u8,
+
+    /// Skip the check for a newer release
+    #[arg(long = "no-update-check", global = true)]
+    pub no_update_check: bool,
 
     /// Path to a config file; overrides the search order
     #[arg(long = "config", global = true, value_name = "FILE")]
@@ -121,6 +132,9 @@ pub enum Commands {
     Nx(NxCommands),
 
     #[command(subcommand)]
+    Nx2(Nx2Commands),
+
+    #[command(subcommand)]
     Xbox(XboxCommands),
 
     #[command(subcommand)]
@@ -131,6 +145,9 @@ pub enum Commands {
 
     #[command(subcommand)]
     Psp(PspCommands),
+
+    #[command(subcommand)]
+    Psx(PsxCommands),
 
     #[command(subcommand)]
     Vita(VitaCommands),
@@ -150,6 +167,9 @@ pub enum Commands {
     #[command(subcommand)]
     Dat(DatCommands),
 
+    #[command(subcommand)]
+    Patch(PatchCommands),
+
     /// Sort a ROM library into per-console folders and compress every file into its best format
     Organize(Box<OrganizeCommand>),
 
@@ -161,6 +181,8 @@ pub enum Commands {
     Info(InfoCommand),
 
     Playlist(PlaylistCommand),
+
+    SelfUpdate(SelfUpdateCommand),
 
     ShellCompletions(ShellCompletionsCommand),
 }
@@ -174,8 +196,11 @@ pub struct OutputArgs {
     pub output_dir: Option<PathBuf>,
 
     /// Output path template applied per file. Tokens: {title}, {titleId}, {region},
-    /// {console}, {serial}, {ext}, {basename}. Resolves against extracted metadata;
-    /// missing tokens fall back to the input basename. Joined under --output-dir
+    /// {console}, {serial}, {version}, {displayVersion}, {contentType}, {baseTitleId},
+    /// {disc}, {contentId}, {ext}, {basename}. Resolves against extracted metadata;
+    /// {title}, {titleId}, and {serial} fall back to the input basename,
+    /// {baseTitleId} to {titleId}, {displayVersion} to {version}, and the other
+    /// tokens to an empty string. Joined under --output-dir
     #[arg(long = "output-template", value_name = "TEMPLATE", conflicts_with_all = ["output", "output_flag"])]
     pub output_template: Option<String>,
 }
@@ -196,6 +221,39 @@ pub struct ConflictArgs {
         conflicts_with = "on_conflict"
     )]
     pub force: bool,
+}
+
+/// The `--delete-source` / `--verify-after` pair shared by the conversion
+/// commands whose runner operation can remove its inputs.
+#[derive(Args, Debug, Clone, Default, Eq, PartialEq)]
+pub struct SourceArgs {
+    /// Delete each input after its output was written, with every file it consists of: a .cue or .gdi with its tracks, split parts, a per-game key file the output no longer needs, a folder input, or an archive whose every entry was used. A folder left empty (or holding only OS junk such as .DS_Store) is removed too; the input folder itself and folders holding other files stay. Failed and skipped files, inputs whose output already existed, and archives holding unused entries keep their sources. With --dry-run, lists what would be deleted
+    #[arg(long = "delete-source", default_value_t = false)]
+    pub delete_source: bool,
+
+    /// Delete a source only after its output passed its format's own verify. Formats without an output check fail as unverified and keep their source
+    #[arg(
+        long = "verify-after",
+        default_value_t = false,
+        requires = "delete_source"
+    )]
+    pub verify_after: bool,
+}
+
+impl SourceArgs {
+    pub fn apply(&self, options: &mut RunOptions) {
+        options.delete_source = self.delete_source.then_some(true);
+        options.verify_after = self.verify_after.then_some(true);
+    }
+}
+
+/// The `--keys` console key file shared by every command whose operation
+/// uses console keys.
+#[derive(Args, Debug, Clone, Default, Eq, PartialEq)]
+pub struct KeysArgs {
+    /// Console key file to use instead of searching for one (prod.keys, aes_keys.txt, bios7.bin, wii.keys, ...). See docs/keys.md
+    #[arg(long = "keys", value_name = "FILE")]
+    pub keys: Option<PathBuf>,
 }
 
 /// The `--max-depth` / `--report` pair shared by the recursive commands.
@@ -253,6 +311,33 @@ mod tests {
     }
 
     #[test]
+    fn keys_flag_parses_on_every_console_key_family() {
+        for args in [
+            &["ctr", "decrypt", "game.cia"][..],
+            &["ctr", "info", "game.cia"],
+            &["ctr", "compress", "game.cia"],
+            &["ntr", "decrypt", "game.nds"],
+            &["rvl", "compress", "game.iso"],
+            &["dol", "verify", "game.iso"],
+            &["wup", "verify", "game.wud"],
+            &["psp", "to-iso", "game.pbp"],
+            &["psx", "to-pbp", "game.cue"],
+            &["vita", "extract", "game.pkg", "out"],
+            &["xenon", "convert", "game.iso"],
+            &["hash", "game.iso"],
+            &["dat", "verify", "game.iso"],
+        ] {
+            let argv: Vec<&str> = ["bin"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .chain(["--keys", "aes_keys.txt"])
+                .collect();
+            let cli = Cli::try_parse_from(&argv);
+            assert!(cli.is_ok(), "{argv:?}: {cli:?}");
+        }
+    }
+
+    #[test]
     fn no_cache_and_rebuild_cache_conflict() {
         let result =
             Cli::try_parse_from(["bin", "--no-cache", "--rebuild-cache", "hash", "game.iso"]);
@@ -270,6 +355,8 @@ mod tests {
         ("vita extract", &[&["out"]]),
         ("xbox extract", &[&["out"]]),
         ("xenon extract", &[&["out"]]),
+        ("nx pack", &[&["--format", "nup"]]),
+        ("nx2 pack", &[&["--format", "nup"]]),
         ("wup compress", &[&["--output", "out"]]),
         ("wup decrypt", &[&["--output", "out"]]),
         (
@@ -279,6 +366,8 @@ mod tests {
                 &["--output", "out", "--dat-id", "d"],
             ],
         ),
+        // PATCH is a required positional.
+        ("patch apply", &[&["p"]]),
         // patch_only requires --patch at the clap level.
         ("organize", &[&["--patch", "p"]]),
     ];
@@ -367,23 +456,26 @@ mod tests {
                 "{op}: base invocation does not parse: {bases:?}"
             );
 
-            // A second positional is the output; failing that, --output-dir
-            // then --output.
+            // Positional output goes after the required arguments; a command
+            // whose required arguments already supply the output (cue merge)
+            // is probed in the plain form instead.
             let output = if cmd.get_positionals().count() > 1 {
+                let out = "out".to_string();
+                let supplied = extras.iter().any(|extra| extra.contains(&"out"));
                 assert!(
-                    Cli::try_parse_from(
-                        ["bin"]
-                            .iter()
-                            .map(|s| (*s).to_string())
-                            .chain(path.iter().cloned())
-                            .chain(["input".to_string(), "out".to_string()])
-                    )
-                    .is_ok(),
+                    parses(&bases, std::slice::from_ref(&out))
+                        || (supplied
+                            && Cli::try_parse_from(
+                                ["bin"]
+                                    .iter()
+                                    .map(|s| (*s).to_string())
+                                    .chain(path.iter().cloned())
+                                    .chain(["input".to_string(), out])
+                            )
+                            .is_ok()),
                     "{op}: positional output does not parse"
                 );
                 OutputKind::Positional
-            } else if cmd.get_opts().any(|a| a.get_long() == Some("output-dir")) {
-                OutputKind::OutputDir
             } else if cmd.get_opts().any(|a| a.get_long() == Some("output")) {
                 let output_flag = "--output".to_string();
                 assert!(
@@ -392,6 +484,8 @@ mod tests {
                     "{op}: --output does not parse"
                 );
                 OutputKind::OutputFlag
+            } else if cmd.get_opts().any(|a| a.get_long() == Some("output-dir")) {
+                OutputKind::OutputDir
             } else {
                 OutputKind::None
             };
@@ -462,6 +556,19 @@ mod tests {
                 // --max-depth is only accepted alongside --recursive.
                 if field == "max_depth" && recursive {
                     tokens.insert(0, "--recursive".to_string());
+                }
+                // chd compress takes --key and ctr compress takes --seeddb only
+                // alongside --decrypt.
+                if matches!(field.as_str(), "key" | "seeddb")
+                    && cmd.get_arguments().any(|a| a.get_id() == "decrypt")
+                {
+                    tokens.insert(0, "--decrypt".to_string());
+                }
+                // On conversion commands --verify-after gates --delete-source.
+                if field == "verify_after"
+                    && cmd.get_arguments().any(|a| a.get_id() == "delete_source")
+                {
+                    tokens.insert(0, "--delete-source".to_string());
                 }
                 // Two option fields can spell the same flag (--full); only
                 // the one the table lists, and so the runner reads for this

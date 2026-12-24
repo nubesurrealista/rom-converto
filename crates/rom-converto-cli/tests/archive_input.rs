@@ -4,7 +4,9 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_rom-converto"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rom-converto"));
+    cmd.env("ROM_CONVERTO_NO_UPDATE_CHECK", "1");
+    cmd
 }
 
 fn combined(output: &Output) -> String {
@@ -15,7 +17,7 @@ fn combined(output: &Output) -> String {
 
 fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
     let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
-    let opts: zip::write::FileOptions<'_, ()> =
+    let opts: zip::write::SimpleFileOptions =
         zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
     for (name, data) in entries {
         zip.start_file(*name, opts).unwrap();

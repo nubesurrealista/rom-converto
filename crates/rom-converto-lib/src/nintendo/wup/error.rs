@@ -21,6 +21,9 @@ pub enum WupError {
     #[error(transparent)]
     Zar(#[from] ZarError),
 
+    #[error(transparent)]
+    NoEmbeddedKeys(#[from] crate::util::embedded_keys::NoEmbeddedKeys),
+
     #[error("invalid zstd compression level {level}: must be in the range {min}..={max}")]
     InvalidCompressionLevel { level: i32, min: i32, max: i32 },
 
@@ -45,6 +48,12 @@ pub enum WupError {
     #[error("FST section is malformed")]
     InvalidFst,
 
+    #[error("the title has no ticket and no embedded keys to derive its title key")]
+    NoTicketNoKeys(#[source] crate::util::embedded_keys::NoEmbeddedKeys),
+
+    #[error("the title has no ticket and the key derived from the title ID does not decrypt it")]
+    DerivedTitleKeyWrong,
+
     #[error("unknown common key index {0}")]
     InvalidCommonKeyIndex(u8),
 
@@ -60,11 +69,17 @@ pub enum WupError {
     #[error("AES operation failed: {0}")]
     AesError(String),
 
-    #[error("disc key file missing or unreadable: {0}")]
+    #[error(transparent)]
+    Keys(#[from] crate::keys::KeysError),
+
+    #[error(
+        "no Wii U disc key that decrypts {} was found; add <name>.key or game.key beside it, list it in wiiu_disc.keys or keys.txt, or pass --key",
+        .0.display()
+    )]
     DiscKeyMissing(PathBuf),
 
-    #[error("disc key file is malformed: {0}")]
-    DiscKeyMalformed(String),
+    #[error("no disc key in {} decrypts this Wii U disc", .0.display())]
+    DiscKeyNotInFile(PathBuf),
 
     #[error("disc key did not decrypt the partition table; wrong key?")]
     DiscKeyWrong,

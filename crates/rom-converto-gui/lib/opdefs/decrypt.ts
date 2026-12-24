@@ -1,10 +1,11 @@
-import { NX_KEYS_AUTO, NX_KEYS_TOOLTIP, commonOptions, directoryConflict, recursiveFields, runArgs, runnerDerivedOutput, templateIsActive, type OpDef } from "./types";
+import { NX_KEYS_AUTO, NX_KEYS_TOOLTIP, commonOptions, deleteSourceField, directoryConflict, recursiveFields, runArgs, runnerDerivedOutput, templateIsActive, type OpDef } from "./types";
 import { nxKeysColor, nxKeysDisplay } from "./nx-keys";
 import { useCtrDecryptStore } from "~/stores/ctr-decrypt";
 import { useWupDecryptStore } from "~/stores/wup-decrypt";
 import { usePs3DecryptStore } from "~/stores/ps3-decrypt";
 import { useNtrDecryptStore } from "~/stores/ntr-decrypt";
 import { useNxDecryptStore } from "~/stores/nx-decrypt";
+import { useNxFirmwareDecryptStore } from "~/stores/nx-firmware-decrypt";
 import { basename, deriveDecryptedPath, deriveDnspPath, hasArchiveExt, withOutputDir } from "~/composables/useDerivedPath";
 
 const ARCHIVE_EXTS = ["zip", "7z", "rar", "tar", "tgz", "gz"];
@@ -141,18 +142,18 @@ const ps3: OpDef = {
 	resultKind: "convert",
 	title: "Decrypt PS3 ISO",
 	subtitle: "Removes disc encryption for emulator use.",
-	dropText: "Drop encrypted .iso files or folders. Uses the built-in key database or a sibling .dkey if no key is set",
+	dropText: "Drop encrypted .iso files or folders. Without a key file, uses a sibling .dkey or .key, then ps3_disc.keys, then the built-in database",
 	acceptedExts: ["iso", ...ARCHIVE_EXTS],
 	browseFilters: [{ name: "PS3 ISO", extensions: ["iso"] }],
 	fields: [
 		{
 			kind: "file",
 			key: "key",
-			label: "Disc key (.dkey)",
-			filters: [{ name: "Disc key", extensions: ["dkey"] }],
+			label: "Disc key",
+			filters: [{ name: "Disc key", extensions: ["dkey", "key", "keys"] }],
 			display: (s) => (s.key ? `${basename(s.key)} ✓` : ""),
-			placeholder: "Automatic (database, then sibling .dkey)",
-			tooltip: "The disc's 16-byte data key. When left empty, it is looked up in the built-in database by the disc's title ID, then a sibling <input>.dkey next to the ISO.",
+			placeholder: "Automatic (sibling .dkey or .key, ps3_disc.keys, database)",
+			tooltip: "A .dkey, a raw 16-byte .key, or a disc key list such as ps3_disc.keys. Only this file is used, and each disc takes the key from it that decrypts the disc. When left empty, a sibling <input>.dkey or <input>.key is tried, then ps3_disc.keys beside the ISO, the app, the current folder or the config folder, then the built-in database by the disc's title ID.",
 		},
 		{
 			kind: "toggle",
@@ -162,8 +163,9 @@ const ps3: OpDef = {
 				"Skips the encryption and disc-key check before converting. Use if a correct key is rejected because the disc's sampled sectors are all compressed data.",
 		},
 		...recursiveFields(),
+		deleteSourceField(),
 	],
-	note: "The data key is resolved from the key field above, else the built-in database by title ID, else a sibling <input>.dkey.",
+	note: "The data key comes from the key field above, else a sibling <input>.dkey or <input>.key, else ps3_disc.keys, else the built-in database by title ID.",
 	outputRows: [
 		{
 			kind: "directory",
@@ -292,7 +294,7 @@ const nx: OpDef = {
 			placeholder: "None",
 			set: (s, v) => { s.outputTemplate = v; },
 			tooltip:
-				"Optional filename pattern built from tokens like {title}, {titleId}, {region}, {console}, {serial}, {ext}, and {basename}. Values come from the file's extracted metadata; a token that can't be resolved falls back to the input's plain filename. Combined with the output directory above.",
+				"Optional filename pattern built from tokens like {title}, {titleId}, {region}, {console}, {serial}, {version}, {displayVersion}, {contentType}, {baseTitleId}, {disc}, {contentId}, {ext}, and {basename}. Values come from the file's extracted metadata; a token that can't be resolved falls back to the input's plain filename. Combined with the output directory above.",
 		},
 		{
 			kind: "report",
@@ -327,4 +329,62 @@ const nx: OpDef = {
 	chips: (store) => (store.keys ? "keys" : ""),
 };
 
-export const decryptOps: OpDef[] = [ctr, wup, ps3, ntr, nx];
+const nxFirmware: OpDef = {
+	op: "decrypt",
+	console: "nx-firmware",
+	opLabel: "Decrypt",
+	storeId: "nx-firmware-decrypt",
+	useStore: useNxFirmwareDecryptStore,
+	command: "cmd_run",
+	resultKind: "convert",
+	title: "Decrypt Switch firmware for NxEmu",
+	subtitle: "Writes a DNSP with every firmware NCA in plaintext.",
+	dropText: "Drop a firmware folder or .zip",
+	acceptedExts: [],
+	browseFilters: [{ name: "Firmware", extensions: ["zip"] }],
+	browseAlsoDirectory: true,
+	singleInput: true,
+	fields: [
+		{
+			kind: "file",
+			key: "keys",
+			label: "prod.keys",
+			tooltip: NX_KEYS_TOOLTIP,
+			filters: [{ name: "prod.keys", extensions: ["keys", "txt"] }],
+			display: nxKeysDisplay,
+			placeholder: NX_KEYS_AUTO,
+			color: nxKeysColor,
+		},
+	],
+	note: "Needs prod.keys. Takes a firmware folder or .zip of .nca files.",
+	outputRows: [
+		{
+			kind: "directory",
+			label: "Directory",
+			display: (s) => s.outputDir || "",
+			placeholder: "Same as source",
+			value: (s) => s.outputDir,
+			set: (s, v) => { s.outputDir = v; },
+			tooltip: "Where the decrypted firmware is written. Leave empty to write it next to the source. The file is named after the firmware folder or zip.",
+		},
+	],
+	showConflict: true,
+	actionNote: "Output only loads in NxEmu.",
+	buildArgs: (store, item, taskId) =>
+		runArgs(
+			"nx.decrypt_firmware",
+			item.path,
+			null,
+			{
+				keys: store.keys || null,
+				output_dir: store.outputDir || null,
+				on_conflict: store.onConflict,
+				skip_space_check: store.skipSpaceCheck,
+			},
+			false,
+			taskId,
+		),
+	chips: (store) => (store.keys ? "keys" : ""),
+};
+
+export const decryptOps: OpDef[] = [ctr, wup, ps3, ntr, nx, nxFirmware];

@@ -3,8 +3,8 @@
 //! needs but a cartridge dump does not carry.
 
 use crate::nintendo::ctr::constants::{
-    CIA_CERT_CHAIN_SIZE, CIA_CONTENT_INDEX_SIZE, CTR_KEY_0X2C, CTR_KEYS_1, CTR_MEDIA_UNIT_SIZE,
-    NCCH_FLAGS7_FIXED_KEY, NCCH_FLAGS7_NOCRYPTO,
+    CIA_CERT_CHAIN_SIZE, CIA_CONTENT_INDEX_SIZE, CTR_MEDIA_UNIT_SIZE, NCCH_FLAGS7_FIXED_KEY,
+    NCCH_FLAGS7_NOCRYPTO, fixed_ncch_key, key_x,
 };
 use crate::nintendo::ctr::convert::template::{retail_cert_chain, template_ticket};
 use crate::nintendo::ctr::decrypt::cia::{Aes128Ctr, derive_ctr_key, get_ncch_aes_counter};
@@ -59,8 +59,7 @@ pub async fn cci_to_cia(
     debug!("CCI title ID: {title_id:016X}");
 
     let mut partitions: Vec<PartitionInfo> = Vec::new();
-    for i in 0..3usize {
-        let entry = &ncsd.partition_table[i];
+    for (i, entry) in ncsd.partition_table.iter().enumerate().take(3) {
         if entry.size == 0 {
             continue;
         }
@@ -229,19 +228,14 @@ async fn patch_cxi_prefix(file: &mut File, p: &PartitionInfo) -> Result<PatchedC
     } else if uses_fixed_key {
         let title_id_u64 = u64::from_le_bytes(ncch_header.titleid);
         let is_system = (title_id_u64 >> 32) & 0x10 != 0;
-        let fixed = if is_system {
-            CTR_KEYS_1[1]
-        } else {
-            CTR_KEYS_1[0]
-        };
-        Some(u128::to_be_bytes(fixed))
+        Some(u128::to_be_bytes(fixed_ncch_key(usize::from(is_system))?))
     } else {
         let key_y = u128::from_be_bytes(
             ncch_header.signature[..16]
                 .try_into()
                 .expect("16-byte slice"),
         );
-        Some(derive_ctr_key(CTR_KEY_0X2C, key_y))
+        Some(derive_ctr_key(key_x(0)?, key_y)?)
     };
 
     let counter = get_ncch_aes_counter(&ncch_header, NcchSection::ExHeader);

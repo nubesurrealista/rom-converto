@@ -107,8 +107,14 @@ pub(super) async fn match_plans(
             platform: None,
         };
     }
+    // A CDN title is no single image a DAT lists: it keeps its folder or
+    // archive name, and never degrades to a match error that suspends clean.
+    let lookups: Vec<usize> = keep
+        .into_iter()
+        .filter(|&index| !super::cdn::is_cdn(&plans[index].action))
+        .collect();
 
-    for page in keep.chunks(BULK_MAX_ITEMS * MAX_IN_FLIGHT) {
+    for page in lookups.chunks(BULK_MAX_ITEMS * MAX_IN_FLIGHT) {
         let mut firsts: Vec<FirstPass> = Vec::with_capacity(page.len());
         for &index in page {
             if cancel.is_cancelled() {
@@ -1035,7 +1041,11 @@ mod tests {
         let archive = archive.to_path_buf();
         let staged_archive = archive.clone();
         let resolved = tokio::task::spawn_blocking(move || {
-            crate::util::resolve_input(&staged_archive, crate::info::SUPPORTED_INFO_EXTENSIONS)
+            crate::util::resolve_input(
+                &staged_archive,
+                crate::info::SUPPORTED_INFO_EXTENSIONS,
+                &crate::util::CancelToken::new(),
+            )
         })
         .await
         .unwrap()
@@ -1058,6 +1068,7 @@ mod tests {
             basis,
             digests: Some(digests),
             crc: None,
+            tracks: Vec::new(),
         });
     }
 
@@ -1112,7 +1123,7 @@ mod tests {
         rom.extend_from_slice(&body);
         let zip_path = dir.path().join("Game.zip");
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("Game.sfc", opts).unwrap();
         zip.write_all(&rom).unwrap();
@@ -1217,7 +1228,7 @@ mod tests {
         rom.extend_from_slice(&body);
         let zip_path = dir.path().join("Game.zip");
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("Game.sfc", opts).unwrap();
         zip.write_all(&rom).unwrap();

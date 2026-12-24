@@ -10,6 +10,7 @@ use crate::util::{
 };
 use anyhow::Result;
 use log::{info, warn};
+use rom_converto_lib::keys::console::{Console, prepare};
 use rom_converto_lib::runner::models::{
     OrganizeRow, PlaylistsData, RunData, RunOptions, RunRequest, RunResponse, RunRow,
 };
@@ -198,8 +199,8 @@ fn is_reported_skip(record: &ReportRecord) -> bool {
 }
 
 /// The runner rejects an empty batch input as an invalid argument: "no files
-/// with extensions ... found in ...", or "no title directories found in ..."
-/// for a CDN dump.
+/// with extensions ... found in ...", or "no title directories or archives
+/// found in ..." for a CDN dump.
 fn is_empty_input(err: &anyhow::Error) -> bool {
     let text = err.to_string();
     text.starts_with("no ") && text.contains(" found in ")
@@ -252,7 +253,8 @@ pub(crate) fn direction(operation: &str) -> TallyDirection {
         "cso.decompress" | "ctr.decompress" | "dol.decompress" | "rvl.decompress"
         | "rvz.decompress" | "nx.decompress" | "wup.to_wud" => TallyDirection::Decompress,
         "chd.extract" | "psp.extract" | "vita.extract" | "xbox.extract" | "xenon.extract"
-        | "xenon.convert" | "nx.split" | "ctr.unbundle" | "wup.decrypt" | "playlist.write" => {
+        | "xenon.convert" | "nx.split" | "nx.extract" | "nx.unpack" | "nx.rebuild"
+        | "nx2.unpack" | "ctr.unbundle" | "wup.decrypt" | "playlist.write" => {
             TallyDirection::CountOnly
         }
         _ => TallyDirection::Convert,
@@ -409,18 +411,20 @@ fn fail_unreadable(path: &Path, reason: &str, failed: &mut usize) {
 }
 
 /// Stages one walked input off the async runtime. A staging failure counts
-/// the file as failed instead of aborting the batch.
+/// the file as failed instead of aborting the batch; a cancel aborts it.
 async fn stage_or_fail(
     path: &Path,
     exts: &'static [&'static str],
     failed: &mut usize,
-) -> Option<ResolvedInput> {
-    match resolve_input_off_runtime(path.to_path_buf(), exts).await {
-        Ok(resolved) => Some(resolved),
+    cancel: &CancelToken,
+) -> Result<Option<ResolvedInput>> {
+    match resolve_input_off_runtime(path.to_path_buf(), exts, cancel).await {
+        Ok(resolved) => Ok(Some(resolved)),
+        Err(_) if cancel.is_cancelled() => Err(Cancelled.into()),
         Err(e) => {
             *failed += 1;
             warn!("[FAIL] {}: {e}", path.display());
-            None
+            Ok(None)
         }
     }
 }
@@ -454,7 +458,7 @@ pub async fn cso_verify(
             total_progress.advance(bytes);
             continue;
         }
-        let Some(resolved) = stage_or_fail(&path, EXTS, &mut failed).await else {
+        let Some(resolved) = stage_or_fail(&path, EXTS, &mut failed, cancel).await? else {
             total_progress.advance(bytes);
             continue;
         };
@@ -487,6 +491,7 @@ pub async fn dol_verify(
     progress: &dyn ProgressReporter,
     total_progress: &crate::util::TotalProgress,
     input_dir: &Path,
+    keys: Option<&Path>,
     full: bool,
     max_depth: Option<usize>,
     cancel: &CancelToken,
@@ -514,7 +519,8 @@ pub async fn dol_verify(
             total_progress.advance(bytes);
             continue;
         }
-        let Some(resolved) = stage_or_fail(&path, EXTS, &mut failed).await else {
+        prepare(keys, Some(&path), None)?;
+        let Some(resolved) = stage_or_fail(&path, EXTS, &mut failed, cancel).await? else {
             total_progress.advance(bytes);
             continue;
         };
@@ -548,6 +554,7 @@ pub async fn rvl_verify(
     progress: &dyn ProgressReporter,
     total_progress: &crate::util::TotalProgress,
     input_dir: &Path,
+    keys: Option<&Path>,
     full: bool,
     max_depth: Option<usize>,
     cancel: &CancelToken,
@@ -575,7 +582,8 @@ pub async fn rvl_verify(
             total_progress.advance(bytes);
             continue;
         }
-        let Some(resolved) = stage_or_fail(&path, EXTS, &mut failed).await else {
+        prepare(keys, Some(&path), Some(Console::Wii))?;
+        let Some(resolved) = stage_or_fail(&path, EXTS, &mut failed, cancel).await? else {
             total_progress.advance(bytes);
             continue;
         };
@@ -608,17 +616,23 @@ pub async fn nx_verify(
     progress: &dyn ProgressReporter,
     total_progress: &crate::util::TotalProgress,
     input_dir: &Path,
-    keys: rom_converto_lib::nintendo::nx::KeySet,
+    exts: &'static [&'static str],
+    keys: Option<&Path>,
     max_depth: Option<usize>,
     cancel: &CancelToken,
 ) -> Result<()> {
-    use rom_converto_lib::nintendo::nx::verify_container_async;
+    use rom_converto_lib::nintendo::nx::verify::is_nx_archive;
+    use rom_converto_lib::nintendo::nx::{KeySet, keys_dirs, load_keyset, verify_container_async};
 
-    const EXTS: &[&str] = &["nsp", "xci", "nsz", "xcz", "dnsp", "dxci"];
-    let files = collect_or_warn(input_dir, EXTS, max_depth, cancel).await?;
+    let files = collect_or_warn(input_dir, exts, max_depth, cancel).await?;
     if files.is_empty() {
         return Ok(());
     }
+    let key_dirs = keys_dirs(Some(input_dir));
+    // An explicit --keys fails fast. Otherwise prod.keys loads on the first
+    // file that needs it and the outcome is reused for the rest of the run.
+    let mut keyset = keys.map(|_| load_keyset(keys, &key_dirs)).transpose()?;
+    let mut keys_error: Option<String> = None;
     let total = files.len();
     total_progress.begin(total as u64, files_bytes(&files));
     let mut ok = 0usize;
@@ -634,13 +648,35 @@ pub async fn nx_verify(
             total_progress.advance(bytes);
             continue;
         }
-        let Some(resolved) = stage_or_fail(&path, EXTS, &mut failed).await else {
+        let Some(resolved) = stage_or_fail(&path, exts, &mut failed, cancel).await? else {
             total_progress.advance(bytes);
             continue;
         };
+        // Decided from the staged member, so a zipped `.nx` needs no keys.
+        let file_keys = if is_nx_archive(resolved.path()) {
+            Ok(KeySet::default())
+        } else if let Some(keyset) = &keyset {
+            Ok(keyset.clone())
+        } else if let Some(e) = &keys_error {
+            Err(e.clone())
+        } else {
+            match load_keyset(keys, &key_dirs) {
+                Ok(loaded) => Ok(keyset.insert(loaded).clone()),
+                Err(e) => Err(keys_error.insert(e.to_string()).clone()),
+            }
+        };
+        let file_keys = match file_keys {
+            Ok(k) => k,
+            Err(e) => {
+                failed += 1;
+                warn!("[FAIL] {}: {e}", path.display());
+                total_progress.advance(bytes);
+                continue;
+            }
+        };
         match verify_container_async(
             resolved.path().to_path_buf(),
-            keys.clone(),
+            file_keys,
             progress,
             cancel.clone(),
         )
@@ -668,36 +704,22 @@ pub async fn nx_verify(
     finish_verify(VerifyTally { total, ok, failed })
 }
 
-/// A direct subdirectory of `input_dir` is a NUS title dir when it
-/// holds a `title.tmd` or any community `tmd.<N>` file, mirroring the
-/// NUS layout discovery in the wup loader.
+/// A direct subdirectory of `input_dir` is a NUS title dir when the wup
+/// loader's NUS layout discovery finds a TMD in it.
 fn is_nus_title_dir(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if name == "title.tmd" {
-            return true;
-        }
-        if let Some(rest) = name.strip_prefix("tmd.")
-            && rest.parse::<u32>().is_ok()
-        {
-            return true;
-        }
-    }
-    false
+    rom_converto_lib::nintendo::wup::nus::layout::NusLayout::discover(dir).is_ok()
 }
 
 pub async fn wup_verify(
     progress: &dyn ProgressReporter,
     total_progress: &crate::util::TotalProgress,
     input_dir: &Path,
+    key: Option<PathBuf>,
+    keys: Option<&Path>,
     max_depth: Option<usize>,
     cancel: &CancelToken,
 ) -> Result<()> {
+    use rom_converto_lib::nintendo::wup::disc::DiscKeySource;
     use rom_converto_lib::nintendo::wup::verify_wup_async;
 
     const FILE_EXTS: &[&str] = &["wud", "wux"];
@@ -759,13 +781,14 @@ pub async fn wup_verify(
             total_progress.advance(bytes);
             continue;
         }
+        prepare(keys, Some(&path), Some(Console::WiiU))?;
         // A NUS title directory is verified in place; disc files resolve
         // through an archive when one holds the .wud/.wux member. The
         // staging stays alive until the verify below has finished.
         let staging = if path.is_dir() {
             None
         } else {
-            match stage_or_fail(&path, FILE_EXTS, &mut failed).await {
+            match stage_or_fail(&path, FILE_EXTS, &mut failed, cancel).await? {
                 Some(resolved) => Some(resolved),
                 None => {
                     total_progress.advance(bytes);
@@ -776,7 +799,8 @@ pub async fn wup_verify(
         let target = staging
             .as_ref()
             .map_or_else(|| path.clone(), |r| r.path().to_path_buf());
-        match verify_wup_async(target, None, progress, cancel.clone()).await {
+        let disc_key = DiscKeySource::new(&path, &target, key.clone());
+        match verify_wup_async(target, disc_key, progress, cancel.clone()).await {
             Ok(result) if result.ok => {
                 ok += 1;
                 info!("[OK] {}", path.display());
@@ -855,6 +879,7 @@ pub async fn hash_batch(
     total_progress: &crate::util::TotalProgress,
     input_dir: &Path,
     algos: &[HashAlgo],
+    keys: Option<&Path>,
     max_depth: Option<usize>,
     report_path: Option<&Path>,
     cache: &HashCache,
@@ -875,13 +900,18 @@ pub async fn hash_batch(
         }
         let bytes = file_len(&path);
         let started = Instant::now();
+        // NKit Wii images decode with the Wii common key.
+        prepare(keys, Some(&path), Some(Console::Wii))?;
         // A staged member lives in a temp dir and its digests are the
         // member's, so it hashes without the cache; `None` hashed the raw
         // bytes at the walked path, which the cache may serve.
         let hashed = {
             let walk = path.clone();
-            match tokio::task::spawn_blocking(move || resolve_for_hash(&walk, &HASH_MEMBER_EXTS))
-                .await
+            let token = cancel.clone();
+            match tokio::task::spawn_blocking(move || {
+                resolve_for_hash(&walk, &HASH_MEMBER_EXTS, &token)
+            })
+            .await
             {
                 Ok(Ok(None)) => hash_cached(&path, algos, progress, cache, cancel),
                 Ok(Ok(Some(resolved))) => hash_file(resolved.path(), algos, progress, cancel),
@@ -926,6 +956,30 @@ pub async fn hash_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_cancel_while_staging_aborts_instead_of_counting_a_failure() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("set.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let opts: zip::write::SimpleFileOptions =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("game.iso", opts).unwrap();
+        zip.write_all(b"iso").unwrap();
+        zip.finish().unwrap();
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let mut failed = 0;
+
+        let err = stage_or_fail(&path, &["iso"], &mut failed, &cancel)
+            .await
+            .expect_err("a cancelled run must not stage");
+
+        assert!(Cancelled::in_chain(&err));
+        assert_eq!(failed, 0);
+    }
 
     #[tokio::test]
     async fn recursive_verify_fails_on_an_unreadable_archive() {

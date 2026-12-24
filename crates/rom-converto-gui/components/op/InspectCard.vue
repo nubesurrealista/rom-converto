@@ -39,6 +39,7 @@ const iconUrl = computed(() => {
 
 const iconCaption = computed(() => {
 	if (props.info.kind === "nx" && !props.info.full) return "Load prod.keys";
+	if (props.info.kind === "nx_firmware") return "Firmware";
 	// Vita pkg artwork sits behind PFS; it only decrypts with a license
 	// (work.bin / .rif) next to the package.
 	if (props.info.kind === "pkg" && props.info.platform === "vita") return "Add work.bin";
@@ -57,7 +58,8 @@ const mediaBadge = computed(() => mod.value.media?.(props.info) ?? null);
 const metaLine = computed(() => (mod.value.meta?.(props.info) ?? []).filter(Boolean).join(" · "));
 
 const statRow = computed<Stat[]>(() => [
-	{ label: "Size", value: formatBytes(mod.value.size(props.info)) },
+	// Firmware info carries no byte count.
+	...(props.info.kind === "nx_firmware" ? [] : [{ label: "Size", value: formatBytes(mod.value.size(props.info)) }]),
 	...(mod.value.stats?.(props.info) ?? []),
 ]);
 
@@ -281,6 +283,7 @@ async function saveIcon() {
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+	user-select: text;
 }
 
 .rc-inspect-card__badge {
@@ -314,6 +317,7 @@ async function saveIcon() {
 	color: var(--t4);
 	overflow-wrap: anywhere;
 	text-wrap: pretty;
+	user-select: text;
 }
 
 .rc-inspect-card__stats {
@@ -416,9 +420,11 @@ async function saveIcon() {
 	border-top: 1px solid var(--a06);
 }
 
+/* The app shell turns selection off; Inspect values are meant to be copied. */
 .rc-inspect-card__section :deep(.rc-kv__value) {
 	font-family: inherit;
 	font-variant-numeric: tabular-nums;
+	user-select: text;
 }
 
 .rc-inspect-card__hash-row {

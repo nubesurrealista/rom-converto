@@ -12,6 +12,11 @@ export const useOrganizeStore = defineStore("organize", () => {
   const dat = ref(false);
   const moveSource = ref(false);
   const playlists = ref(false);
+  const bundle = ref(false);
+  const noTrim = ref(false);
+  const noMigrate = ref(false);
+  const noDecrypt = ref(false);
+  const noCompress = ref(false);
   const multiDiscDirs = ref(false);
   const allowEncrypted = ref(false);
   const maxDepth = ref<number | null>(null);
@@ -43,6 +48,7 @@ export const useOrganizeStore = defineStore("organize", () => {
   const dirLetterGroup = ref(false);
   // Empty means "follow the config file"; the segmented options carry the
   // explicit values.
+  const archiveFormat = ref("");
   const zipFormat = ref("");
   const zipExclude = ref("");
   const linkMode = ref("");
@@ -117,6 +123,11 @@ export const useOrganizeStore = defineStore("organize", () => {
     dat.value = false;
     moveSource.value = false;
     playlists.value = false;
+    bundle.value = false;
+    noTrim.value = false;
+    noMigrate.value = false;
+    noDecrypt.value = false;
+    noCompress.value = false;
     multiDiscDirs.value = false;
     allowEncrypted.value = false;
     maxDepth.value = null;
@@ -143,6 +154,7 @@ export const useOrganizeStore = defineStore("organize", () => {
     dirLetterCount.value = null;
     dirLetterLimit.value = null;
     dirLetterGroup.value = false;
+    archiveFormat.value = "";
     zipFormat.value = "";
     zipExclude.value = "";
     linkMode.value = "";
@@ -167,6 +179,11 @@ export const useOrganizeStore = defineStore("organize", () => {
     dat,
     moveSource,
     playlists,
+    bundle,
+    noTrim,
+    noMigrate,
+    noDecrypt,
+    noCompress,
     multiDiscDirs,
     allowEncrypted,
     maxDepth,
@@ -193,6 +210,7 @@ export const useOrganizeStore = defineStore("organize", () => {
     dirLetterCount,
     dirLetterLimit,
     dirLetterGroup,
+    archiveFormat,
     zipFormat,
     zipExclude,
     linkMode,

@@ -16,15 +16,15 @@ else contains conversion logic.
 | `crates/rom-converto-gui` | Nuxt 4 + Vue + Pinia frontend. `src-tauri/` is the Tauri 2 shell and the Cargo member. |
 | `crates/rom-converto-ffi` | C ABI (`cdylib`). Header `include/rom_converto.h` is hand-maintained. |
 | `crates/rom-converto-benchmark` | Reference-tool comparison harness. CI compiles and lints it but never runs a benchmark. |
-| `docs/` | User docs: `cli.md`, `gui.md`, `formats.md`, `configuration.md`, `ffi.md`, `development.md`. |
-| `resources/` | Embedded key tables and cert chains. `docs/development.md` explains how `nds_blowfish.bin` is regenerated. |
+| `docs/` | User docs, indexed in `docs/README.md`. `consoles/*.md` has one page per console family; `cli.md`, `formats.md`, `gui.md`, `keys.md`, `install.md`, `batch-conversion.md`, `organize.md`, `library-tools.md`, `configuration.md`, `technical.md`, `ffi.md` and `development.md` cover the rest. |
+| `resources/` | Embedded key tables and cert chains. Key files keep the names and formats the key search reads. `docs/development.md` explains how `nds_blowfish.bin` is regenerated. |
 | `benchmark/` | Published benchmark results. |
 
 Inside the library:
 
-- One module per platform or format, for example `nintendo/{ctr,dol,rvl,wup,nx,ntr,disc}`, `sony/`, `microsoft/`, `sega/`, `disc/{chd,cue,...}`, `cso/`, `zar/`, `dat/`, `patch/`, plus `info/`, `config/`, `playlist/`.
+- One module per platform or format, for example `nintendo/{ctr,dol,rvl,wup,nx,nup,nxar,ntr,disc}`, `sony/`, `microsoft/`, `sega/`, `atari/`, `bandai/`, `snk/`, `disc/{chd,cue,...}`, `cso/`, `zar/`, `dat/`, `patch/`, plus `info/`, `config/`, `keys/`, `playlist/`.
 - A format module has `error.rs` (a `thiserror` enum), `info.rs`, `verify.rs`, and `test_fixtures.rs` where applicable. Follow that layout for new formats.
-- `runner/` is the single operation registry: `ops.rs` (`OpSpec` rows in `OPS`, handlers), `ops_misc.rs`, `ops_ms.rs`, `ops_sony.rs`, `models.rs` (`RunRequest`, `RunOptions`, `RunResponse`), `cli_echo.rs` (the tables that map runner options to CLI flags), `organize/`.
+- `runner/` is the single operation registry: `ops.rs` (`OpSpec` rows in `OPS`, handlers), `ops_misc.rs`, `ops_ms.rs`, `ops_sony.rs`, `ops_nx_pack.rs`, `models.rs` (`RunRequest`, `RunOptions`, `RunResponse`), `cli_echo.rs` (the tables that map runner options to CLI flags), `organize/`.
 - `util/` holds shared pieces: `ProgressReporter`, `CancelToken`, archive staging, conflict handling, atomic writes, reports, the hash cache, worker pools.
 
 ## Workflow
@@ -39,17 +39,28 @@ Inside the library:
 
 ### Commit messages
 
-Conventional Commits, one line, no body:
+Conventional Commits, one short line, no body:
 
 ```
 fix(chd): extract CD images to one bin per track
-feat(nx): decrypt nsp and xci into nxemu dnsp and dxci across lib, cli and gui
-perf(wup): decrypt by range and stream titles into wua
+feat(nx): decrypt nsp and xci to dnsp and dxci
+perf(wup): stream titles into wua
 docs(cli): align organize help with sibling commands
+deps: bump rsa v0.11 -> v0.12
 ```
 
-- Use these types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `chore`, `ci`.
-- Scope is the console or feature area: `ctr`, `dol`, `rvl`, `wup`, `nx`, `nds`, `chd`, `cso`, `cue`, `psp`, `ps3`, `vita`, `xbox`, `xenon`, `dat`, `hash`, `organize`, `patch`, `archive`, `info`. Crate scopes are `lib`, `cli`, `gui`, `ffi`, `runner`, `release`. Join several with commas: `fix(dol,rvl): ...`. Cross-cutting commits may omit it.
+- Hard limit: 72 characters for the whole subject, type and scope included. Aim for 50. This applies to PR titles too, since they become the squash commit subject.
+- Say what changed and stop. Leave out why, how, and follow-on effects. Those go in the PR description or the docs.
+- Avoid version numbers, except in a dependency bump that still fits the limit: `deps: bump rsa v0.11 -> v0.12`.
+- Many older subjects in `git log` are too long. Do not copy their length.
+
+  ```
+  Bad:  fix(ctr): stop warning that .bcxi bundles may not load now that azahar 2127.0 boots cxi mains
+  Good: fix(ctr): drop the stale .bcxi load warning
+  ```
+
+- Use these types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `deps`, `chore`, `ci`.
+- Scope is the console or feature area: `ctr`, `dol`, `rvl`, `wup`, `nx`, `nx2`, `nds`, `ntr`, `chd`, `cso`, `cue`, `psp`, `psx`, `ps3`, `vita`, `xbox`, `xenon`, `dat`, `hash`, `keys`, `organize`, `playlist`, `patch`, `archive`, `info`. Crate scopes are `lib`, `cli`, `gui`, `ffi`, `runner`, `release`. Join several with commas: `fix(dol,rvl): ...`. Cross-cutting commits may omit it.
 - Start with a lowercase verb. Describe the fix or feature itself. Never name another tool as the reference in the subject ("like Dolphin", "match nsz", "per Atmosphere"). The changelog is generated from these lines and must read cleanly on its own.
 - Never edit `CHANGELOG.md` or the workspace version in `Cargo.toml`. Release automation on `main` bumps both and commits `chore(release): vX.Y.Z [skip ci]`.
 
@@ -132,7 +143,7 @@ This rule does not apply to `docs/*.md`, the README, clap help text, UI strings,
 - Reuse the shared groups in `commands/mod.rs`: `OutputArgs`, `ConflictArgs` (`--on-conflict`, `-f/--force`), `BatchArgs` (`--max-depth`, `--report`). Declare `-R/--recursive` per command with help text that names the extensions it scans. Precedence is flag, then preset, then config file, then built-in default.
 - `--dry-run` plans through the same code as a real run and writes no conversion output. Reports and logs that the user asked for are still written.
 - `--report` chooses CSV, JSON, or HTML from the file extension.
-- Document every new flag or subcommand in `docs/cli.md` in the same PR. Keep sibling commands consistent: same flag names, same wording, same grouping.
+- Document every new flag or subcommand in the same PR, in the command reference of its page (`docs/consoles/*.md`, `docs/organize.md` or `docs/library-tools.md`). A flag shared by most commands goes in `docs/cli.md` under Shared behaviors. Keep sibling commands consistent: same flag names, same wording, same grouping.
 
 ## Adding or changing an operation
 
@@ -142,7 +153,7 @@ Operations flow lib -> runner -> front ends. A new operation touches all of thes
 2. Runner: an `OpSpec` row in `runner/ops.rs` `OPS` and a handler in `ops.rs` or one of the `ops_*.rs` files. A row that writes files and recurses also sets `derive_output` (the default output for an input basis) or `batch_output_dir`, which the batch uses to skip two children that would write the same output; a table test checks it, and `cue.merge`, which writes to an explicit output only, is exempt. New options are fields on `RunOptions` in `runner/models.rs`.
 3. CLI echo: rows in `runner/cli_echo.rs` (`FIELDS`, `PATH_FLAGS`, `PATH_OUTPUT`). The test `cli_echo_derivations_parse` in `rom-converto-cli/src/commands/mod.rs` checks that every derived command parses; add required arguments to `REQUIRED_EXTRA` there.
 4. CLI: a subcommand in the family's file under `rom-converto-cli/src/commands/`, new extensions in `ALL_IMAGE_EXTS` (`commands/support.rs`).
-5. GUI: an op definition in `lib/opdefs/*.ts`, a store via `makeOpStore` in `stores/<op>.ts`, regenerated `types/generated`. The def's `acceptedExts` (minus archive extensions) must equal the `input_exts` of the op the page runs, or its `batch_exts` when that is unset, so a folder scan and the job pick the same archive member. A page that toggles between two ops takes the union of their lists (Wii U conversion), and a def whose op stages its inputs itself, such as `nx.merge`, lists what that op reads. A page that routes each item to an op by its extension (PSP / PS2 conversion) lists exactly the extensions it routes, sends every archive to one of its ops, and documents in `docs/gui.md` that an archive holding only the other op's image fails with "no matching image". Add mock data in `lib/ipc-mock.ts` only for a new Tauri command or a new result shape.
+5. GUI: an op definition in `lib/opdefs/*.ts`, a store via `makeOpStore` in `stores/<op>.ts`, regenerated `types/generated`. The def's `acceptedExts` (minus archive extensions) must equal the `input_exts` of the op the page runs, or its `batch_exts` when that is unset, so a folder scan and the job pick the same archive member. A page that toggles between two ops takes the union of their lists (Wii U conversion), and a def whose op stages its inputs itself, such as `nx.merge`, lists what that op reads. A page that routes each item to an op by its extension (PSP / PS2 conversion) lists exactly the extensions it routes, sends every archive to one of its ops, and documents in the console page's Desktop app section that an archive holding only the other op's image fails with "no matching image". Add mock data in `lib/ipc-mock.ts` only for a new Tauri command or a new result shape.
 6. Docs as listed under Documentation, plus the README table if a console or format is new.
 
 The FFI needs no change unless the JSON contract changes.
@@ -160,11 +171,11 @@ The desktop app is the CLI with a window. Users must be able to learn one and pr
 
 ### Parity with the CLI
 
-- Map every GUI option to a CLI flag with the same name and meaning. Group options as `docs/cli.md` groups them. Document any default that differs from the CLI in `docs/gui.md`.
+- Map every GUI option to a CLI flag with the same name and meaning. Group options as the command reference groups them. Document any default that differs from the CLI in the Desktop app section of the console page.
 - Each page shows the equivalent CLI command. `buildCliCommand` in `composables/useCliEcho.ts` builds it from the generated `cli_echo` manifest; never assemble command strings by hand.
 - Dry run uses the same planner as `--dry-run` and writes no conversion output.
 - Inspect reads files through the same path as `rom-converto info`.
-- Document a GUI behaviour that differs from the CLI (for example conflict handling on a page, folder scanning that creates one job per file) in `docs/gui.md` in the same PR. Deliberately CLI-only features are listed there too; do not add pages for them without discussion.
+- Document a GUI behaviour that differs from the CLI (for example conflict handling on a page, folder scanning that creates one job per file) in the same PR: in the Desktop app section of the console page, or in `docs/gui.md` when it applies to every page. Exact edge rules go in `docs/technical.md`, with a short line and a link in `docs/gui.md`. Deliberately CLI-only features are listed in `docs/gui.md`; do not add pages for them without discussion.
 
 ### Safety
 
@@ -207,8 +218,19 @@ Run `pnpm dev` and open the page in a browser, then `pnpm tauri dev` for the nat
 
 ## Documentation
 
-- Update the docs in the same PR as a user-facing change: `docs/cli.md` for flags, `docs/gui.md` for pages, `docs/formats.md` for inputs, outputs, limits, and emulator notes, `docs/configuration.md` for config keys, `docs/ffi.md` for the C API.
-- Style: short sentences, simple words, present tense, imperative where it instructs. State what and why, then stop. No hype words, no emoji. No em dashes or en dashes as punctuation; use periods, commas, or parentheses. Hyphens inside compound words are fine.
+- Docs must match the code. Update them in the same PR as the change that affects them, never in a later one. When you notice a doc that is wrong or out of date, fix it right away, in its own `docs` commit when it is unrelated to your change. Check a technical claim against the code before you write it.
+- Each fact lives on one page; link to it instead of repeating it.
+  - The console page (`docs/consoles/*.md`) for a console's tasks, app pages, format notes, and command reference. `docs/organize.md` and `docs/library-tools.md` hold the tasks and command reference for their commands.
+  - `docs/cli.md` for the command index, behavior shared by most commands, and the utility commands.
+  - `docs/technical.md` for the exact archive rules, source deletion rules, and memory and size limits.
+  - `docs/batch-conversion.md` for folder workflows, `docs/gui.md` for app behavior shared by every page.
+  - `docs/formats.md` for the conversion table, recommended formats, and inspection support.
+  - `docs/keys.md` for key files, `docs/configuration.md` for config keys, `docs/ffi.md` for the C API, `docs/install.md` for downloads and updates.
+  - A new page goes in the `docs/README.md` index.
+- Write for someone who wants to use the tool, not for someone who read the code. General pages (the README, `install.md`, `gui.md`, `batch-conversion.md`, the top of `formats.md`, and the Common tasks of every page) say what to do and what to expect. Edge rules, limits, and internals go in the Format notes, Command reference, or Desktop app section of a console page, or in `docs/technical.md`, with a link from the general page.
+- Console pages share one layout: a summary table, Common tasks, Desktop app, Format notes, Command reference. Task headings name the console, format, or command so each section reads on its own. Flag tables use `Flag | Applies to | Description`.
+- Style: plain English, short sentences (aim for under 25 words), simple words, present tense, imperative where it instructs. State what and why, then stop. Prefer a list or a small table over a long chain of conditions. No filler, no hype words, no emoji. No em dashes or en dashes as punctuation; use periods, commas, or parentheses. Hyphens inside compound words are fine.
+- Link other projects (emulators, tools, frontends, DAT groups) on their first mention per page, so readers do not have to search for them. Use the project's own site or repository, and check that the link works.
 - Keep the README compact and in its current section order. Details belong in `docs/`.
 - Prefer tables for options and formats. State limits in one honest sentence instead of hiding them.
 

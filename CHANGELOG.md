@@ -1,3 +1,112 @@
+# [0.28.0](https://github.com/DevYukine/rom-converto/compare/v0.27.0...v0.28.0) (2026-12-10)
+
+
+### Bug Fixes
+
+* **dol,rvl:** accept negative -l on compress and migrate ([d0169e1](https://github.com/DevYukine/rom-converto/commit/d0169e11d247a253323c13aed920fd2799c8119d))
+* **gui:** move css.devSourcemap to dev.sourcemap.css ([77f7837](https://github.com/DevYukine/rom-converto/commit/77f7837f4d1ae3ec9659872f1cfb99b1802a94ec))
+
+
+### Features
+
+* add version, content type and id template tokens ([0f3439c](https://github.com/DevYukine/rom-converto/commit/0f3439c1ebcffdbd57efaf502f82b10cb8a422d7))
+* **ctr:** accept cdn title archives in cdn-to-cia ([fa3bca1](https://github.com/DevYukine/rom-converto/commit/fa3bca1c513f88f08d7ec27a16e93d8231b1460b))
+* **ctr:** decrypt encrypted roms before compressing with compress --decrypt in cli and gui ([f2e878c](https://github.com/DevYukine/rom-converto/commit/f2e878c1a70eb726cb99d7435fe4d33312333d17))
+* fill title and id tokens for xbox, carts, chd and nup ([89f2d08](https://github.com/DevYukine/rom-converto/commit/89f2d0862dd641e560f797f51f5745857f217e2d))
+* **gui:** make inspect values selectable ([075b6b0](https://github.com/DevYukine/rom-converto/commit/075b6b013019b147d59c8fb502022ca17360e9ad))
+* **organize,ctr:** convert cdn dumps and bundle updates and dlc ([e2458ca](https://github.com/DevYukine/rom-converto/commit/e2458ca84e4aac6320cb9c4d507d4a650d362f6c))
+* **organize:** add --no-compress ([4ad3ab5](https://github.com/DevYukine/rom-converto/commit/4ad3ab59c4b36767545fe04d17b944896efd773d))
+* **organize:** add --no-decrypt ([6759832](https://github.com/DevYukine/rom-converto/commit/6759832a4e3607487cd3c57900b007bebf7e172d))
+* **organize:** add --no-trim and --no-migrate ([3408cda](https://github.com/DevYukine/rom-converto/commit/3408cda405175995b495cf9822997315b0d732de))
+* **organize:** copy cue and gdi sets with --no-compress ([c9d5ed0](https://github.com/DevYukine/rom-converto/commit/c9d5ed060ca1f70db09289dc63d13228fbd6444b))
+* **organize:** name updates and dlc after their base game ([d42a924](https://github.com/DevYukine/rom-converto/commit/d42a92480da681a5d7487d8e2cd3adcea10bb0bb))
+* **rvl:** convert cdn dumps to wad in cli, gui and organize ([de36e33](https://github.com/DevYukine/rom-converto/commit/de36e336dc0cc4c173d4e2117498acbfb55d5904))
+* **wup:** convert cdn dumps to wua in cli, gui and organize ([be0fa43](https://github.com/DevYukine/rom-converto/commit/be0fa4354f2323fea5236c02c3412f9179c7f581))
+
+
+
+# [0.27.0](https://github.com/DevYukine/rom-converto/compare/v0.26.0...v0.27.0) (2026-12-07)
+
+
+### Bug Fixes
+
+* **ctr:** stop warning that .bcxi bundles may not load now that azahar 2127.0 boots cxi mains ([8f7a6e9](https://github.com/DevYukine/rom-converto/commit/8f7a6e9f843e4447074b29dc7a477448e95bfdeb))
+* **ntr:** decrypt and encrypt the Dragon Quest V and Prince of Persia carts mastered with a nonstandard secure-area id ([880e458](https://github.com/DevYukine/rom-converto/commit/880e4580a8ff6cb156eb53150f78c6a75c651393))
+* **nx:** decrypt xci images whose hfs0 hash regions run past their headers ([fe2975c](https://github.com/DevYukine/rom-converto/commit/fe2975cbb934afa32a9db285f0c4259cd2f6c0e6))
+* **wup:** read the app.xml title_version of loadiine titles as hex so wua folders and info carry the real version ([7b79ee4](https://github.com/DevYukine/rom-converto/commit/7b79ee48f789289728d225190f033e1788f2ef66))
+
+
+### Features
+
+* **patch:** apply xdelta3 patches with LZMA or DJW secondary compression, accept .xdelta3 and .xd3, and check their BLAKE3 digests ([117d923](https://github.com/DevYukine/rom-converto/commit/117d9232f42a44f5158c43ca9cce90a62e6fd8e4))
+
+
+
+# [0.26.0](https://github.com/DevYukine/rom-converto/compare/v0.25.0...v0.26.0) (2026-12-04)
+
+
+### Bug Fixes
+
+* **ctr:** keep non-crypto ncch flags on decrypt and look up .3ds seeds by the big-endian title id ([c9beea6](https://github.com/DevYukine/rom-converto/commit/c9beea66da5535f4050b4890ebb281a0e3e86ef1))
+* **info:** take a disc key passed with --keys again, with a deprecation warning ([99ba672](https://github.com/DevYukine/rom-converto/commit/99ba672dfd217fa5ec378e3adfe1ca264211b49d))
+* **keys:** ignore a --keys file without keys for the console with a warning instead of failing ([4886c85](https://github.com/DevYukine/rom-converto/commit/4886c856d4dedbc213bc7a0771c59c19dcbeb3c6))
+* **nx,nx2:** refuse to unpack over a folder that holds other archives ([bcfbfe5](https://github.com/DevYukine/rom-converto/commit/bcfbfe52249aa72b81315add600c05fe8a5302c6))
+* **nx2:** verify zipped nx archives without prod.keys ([d90f40e](https://github.com/DevYukine/rom-converto/commit/d90f40effb7fccb02723df310cc7798c9ee6a4db))
+* **nx:** check nx metadata and manifest size before compressing ([502ee90](https://github.com/DevYukine/rom-converto/commit/502ee90f79463677dc5a0a03858dcebdd3535cd3))
+* **nx:** leave the xci update partition out of merges ([344e988](https://github.com/DevYukine/rom-converto/commit/344e9880ac79e9f0d9f116fe81b19d8dd63f4abc))
+* **nx:** log which prod.keys file is loaded ([d52ef52](https://github.com/DevYukine/rom-converto/commit/d52ef5258b907b2aac1dc1e268a698615efb99d5))
+* **nx:** pack nsp and xci files from a game folder's subfolders as containers ([ec1dcb4](https://github.com/DevYukine/rom-converto/commit/ec1dcb4e34e60d0350806370c499d544c469470b))
+* **nx:** skip delta fragments an update lists but does not contain when merging ([9e003f6](https://github.com/DevYukine/rom-converto/commit/9e003f6e45d725557a42779f11560668563747f7))
+* **ps3,chd:** compress a decrypted 3k3y image without --decrypt and check it with the disc's key first ([e1372ff](https://github.com/DevYukine/rom-converto/commit/e1372ff96f5dbc242d643a2e07df3a19f3ba8498))
+* **ps3:** delete only the key file a decrypt read its key from with --delete-source ([8d9abc4](https://github.com/DevYukine/rom-converto/commit/8d9abc4dc6e480c4323c4d32f4950ffc689d05c1))
+* **ps3:** refuse --skip-probe with --delete-source or with -R and --key, and take the one key of a --key file ([5dfad6b](https://github.com/DevYukine/rom-converto/commit/5dfad6b396ba14e1a60a8cb3d61ec57e607913d7))
+* **wup:** keep a disc key with --delete-source while another disc in its folder still reads it ([c470918](https://github.com/DevYukine/rom-converto/commit/c470918a8941dcbd0699af829e56e522efe90a16))
+* **wup:** keep a title folder that holds files the wua does not pack with --delete-source ([953e1df](https://github.com/DevYukine/rom-converto/commit/953e1df2a9921c138008b872d190797266081a19))
+
+
+### Features
+
+* **keys:** search key files beside the input, executable, cwd and config folder with --keys, --key and --seeddb overrides and one ps3_disc.keys list ([76adbbb](https://github.com/DevYukine/rom-converto/commit/76adbbb827de7986db241ec94a5b9df257b85a15))
+* **ntr:** read the raw DS Blowfish table from nds_blowfish.bin as a key file ([9375706](https://github.com/DevYukine/rom-converto/commit/93757069e5373dd28692552e286a5266a16a6fbe))
+* **nx,nx2:** pack switch and switch 2 games into nup and nx, convert between them, unpack to raw dumps and rebuild dnsp/dxci across lib, cli and gui ([86fe5f5](https://github.com/DevYukine/rom-converto/commit/86fe5f566c7b3287f3f3dfc646ba00bace91419c))
+* **nx:** decrypt firmware dumps into an nxemu firmware dnsp and read firmware info across lib, cli and gui ([85de3e9](https://github.com/DevYukine/rom-converto/commit/85de3e9c40aa7fcd111eff976e5702a2f757966f))
+* **nx:** extract romfs and exefs from base games, updates and dlc ([9a79460](https://github.com/DevYukine/rom-converto/commit/9a79460ee292874f0735a021a8d5f7d974886c17))
+* **nx:** merge every game folder in one batch and write xci from nsp inputs ([2d641d7](https://github.com/DevYukine/rom-converto/commit/2d641d707c66b81d6c46ab91460c6ade9e1f8ff7))
+* **organize:** write 7z, tar and tar.gz archives with --archive-format and repack inputs in another format ([4eba51e](https://github.com/DevYukine/rom-converto/commit/4eba51efe9cb6c383ed02e2d7251105400a0d786))
+* **ps3,chd:** compress decrypted PS3 ISOs to DVD CHD for RPCS3 and decrypt encrypted ones with --decrypt ([385a22c](https://github.com/DevYukine/rom-converto/commit/385a22ceadf0e212809e6e41a1aa5ed048636db2))
+* **psx:** write the eboot to a .pbp output file ([#46](https://github.com/DevYukine/rom-converto/issues/46)) ([040616b](https://github.com/DevYukine/rom-converto/commit/040616b5d56aad256e7916bd35d3cc6b1529308b))
+* **runner,cli,gui:** delete sources after conversion with --delete-source ([9643bed](https://github.com/DevYukine/rom-converto/commit/9643bed319c887e22de7d24134349690cacc0faf))
+
+
+
+# [0.25.0](https://github.com/DevYukine/rom-converto/compare/v0.24.0...v0.25.0) (2026-11-17)
+
+
+### Bug Fixes
+
+* **archive:** stop extracting a member on cancel and abort batch runs as cancelled ([0afccb5](https://github.com/DevYukine/rom-converto/commit/0afccb53ef6582bce1b07d395805de063dcb244d))
+* **cli:** cancel on ctrl-break and console close on windows ([f08d807](https://github.com/DevYukine/rom-converto/commit/f08d80711c225d986f0704f554bfed0c2fb01949))
+* **cli:** never self-update to a keyless build ([2decda2](https://github.com/DevYukine/rom-converto/commit/2decda24591d995377e6ff24188c5e9a2f6717b2))
+* **clippy:** resolve needless_range_loop lints from rust 1.100 ([ebd424c](https://github.com/DevYukine/rom-converto/commit/ebd424cebe5c1dcb7837c4106abf01b9b60edb58))
+* **cli:** run on an 8 MiB thread, cancel on SIGTERM and SIGHUP, accept BOM cue sheets ([8098151](https://github.com/DevYukine/rom-converto/commit/80981514466a237e0534f7e736a14e5978d952b3))
+* **cue:** convert mode 2 images with form 2 sectors to iso, cso and zso ([b23c14d](https://github.com/DevYukine/rom-converto/commit/b23c14d03de503dc4cbb6e55cf20efd1b9d1d0ce))
+* **dat:** rename onto fat32 and exfat and never overwrite a file while rolling back ([925636f](https://github.com/DevYukine/rom-converto/commit/925636f0d3a13965097b29c48dad3403a9968167))
+* **gui:** keep the window maximized on windows ([dd7b324](https://github.com/DevYukine/rom-converto/commit/dd7b324978f25b39b2b27e9db9e3beb5d6603ee5))
+* **psx:** remove an output folder a failed run created and replace an empty eboot ([86513d2](https://github.com/DevYukine/rom-converto/commit/86513d24a3b33081ecc947895ac70cf96cb7262f))
+* **sega,nx:** accept a utf-8 bom in gdi sheets and keys files ([8adca2c](https://github.com/DevYukine/rom-converto/commit/8adca2c85bc9d9b54a7634f51a1f79aa6df0c25c))
+* **sony:** read the serial from root-relative boot paths for psx titles ([#36](https://github.com/DevYukine/rom-converto/issues/36)) ([3ae3781](https://github.com/DevYukine/rom-converto/commit/3ae3781b8a40f511bdc8fef1004c721ff2187b63))
+
+
+### Features
+
+* **cli:** check self-update downloads against the release's SHA256SUMS ([0965d9b](https://github.com/DevYukine/rom-converto/commit/0965d9b02bfbf0670d818626a83e7df20d7f01e3))
+* **dol,rvl:** convert disc images between iso, wbfs, gcz, wia and rvz in one step across lib, cli and gui ([b47bfe8](https://github.com/DevYukine/rom-converto/commit/b47bfe895a77b44cae8ea6c3fdbdc8783aa7fb9f))
+* **lib:** add an embedded-keys feature to build without console keys ([#44](https://github.com/DevYukine/rom-converto/issues/44)) ([f109a4f](https://github.com/DevYukine/rom-converto/commit/f109a4f7a2cf95d904a5a74fa2de8d0536a66446))
+* **patch:** add a standalone patch apply command across lib, cli and gui ([eb4a99d](https://github.com/DevYukine/rom-converto/commit/eb4a99d4a3a5122afb105a501109af16524263b0))
+* **psx:** convert PS1 discs to PSP EBOOT.PBP files ([#37](https://github.com/DevYukine/rom-converto/issues/37)) ([f0c5912](https://github.com/DevYukine/rom-converto/commit/f0c5912ba38aa4dddbf9ab00ff7bced104d70736))
+
+
+
 # [0.24.0](https://github.com/DevYukine/rom-converto/compare/v0.23.2...v0.24.0) (2026-10-11)
 
 
@@ -64,100 +173,6 @@
 * **nx:** decrypt nsp and xci into nxemu dnsp and dxci across lib, cli and gui ([4c26447](https://github.com/DevYukine/rom-converto/commit/4c264475a8098bd44c3a333a1dd31db188d99dba))
 * open archives in recursive batch runs and add -R to nx split and xenon convert ([d4fdc75](https://github.com/DevYukine/rom-converto/commit/d4fdc75c750ec3c461277f07ef18b65093cda6b9))
 * **organize:** place multi-disc sets in per-game folders with --multi-disc-dirs ([25411a6](https://github.com/DevYukine/rom-converto/commit/25411a63a6a8ec1a7a16ac64888ab7a2e3a9b786))
-
-
-
-## [0.23.2](https://github.com/DevYukine/rom-converto/compare/v0.23.1...v0.23.2) (2026-10-02)
-
-
-### Bug Fixes
-
-* **chd:** extract CD images to one bin per track ([97b8ae3](https://github.com/DevYukine/rom-converto/commit/97b8ae3d01c6b63c0d9d032221524a286f7b3dd9))
-
-
-
-## [0.23.1](https://github.com/DevYukine/rom-converto/compare/v0.23.0...v0.23.1) (2026-10-02)
-
-
-### Bug Fixes
-
-* **chd:** extract CD-mode CHDs to .cue and .bin instead of a .iso ([49bc51a](https://github.com/DevYukine/rom-converto/commit/49bc51a37541c7cec90d64529698c3f42bed9b50))
-* **cue:** refuse cue and gdi file names outside the sheet's folder ([c8369d9](https://github.com/DevYukine/rom-converto/commit/c8369d917c3c7a7e21412fa7441d294849d1b0b5))
-* **release:** pin actions and cross, attest releases, verify self-update downloads ([43e3414](https://github.com/DevYukine/rom-converto/commit/43e3414cd2168c09e5678e2a61bd61915e493bb4))
-
-
-
-# [0.23.0](https://github.com/DevYukine/rom-converto/compare/v0.22.0...v0.23.0) (2026-10-01)
-
-
-### Bug Fixes
-
-* **archive:** find zip members stored with CP437 names ([c775a82](https://github.com/DevYukine/rom-converto/commit/c775a820461de6ba45c5f9562b90a8924257bd61))
-* **archive:** refuse drive-relative member names on Windows ([53090fc](https://github.com/DevYukine/rom-converto/commit/53090fc6faac6640be45a45fababab8d0af91418))
-* **chd:** compress every bin of a multi-file cue and store INDEX 00 pregaps like chdman ([5fe7a1a](https://github.com/DevYukine/rom-converto/commit/5fe7a1abbfba84ab3ad37ace298b06282b398a0e))
-* **chd:** store and regenerate cue POSTGAP like chdman ([f466a4d](https://github.com/DevYukine/rom-converto/commit/f466a4d9539e3667c34c6e34cd1dcfcef7f34875))
-* **ctr:** cap the ExeFS icon read at the SMDH size ([fefa70b](https://github.com/DevYukine/rom-converto/commit/fefa70b8225da76a5791b97e746a442d64d6f37c))
-* **ctr:** stop corrupting CIA contents after the first on decrypt and encrypt ([40f89a1](https://github.com/DevYukine/rom-converto/commit/40f89a1116abf569fb1d576957760026c49f811f))
-* **dat:** count a cue track once when its path has redundant parts ([393e083](https://github.com/DevYukine/rom-converto/commit/393e083f37cb9c6f282383ef711fff637120e7fe))
-* **dol,rvl:** decode Japanese banner text, game names and file names ([296c002](https://github.com/DevYukine/rom-converto/commit/296c0025e8416145c08b1ea8276312a572a59617))
-* **dol,rvl:** fail verify on a broken RVZ container and show why ([451a219](https://github.com/DevYukine/rom-converto/commit/451a219c81d6593241e38a83fd8c649984187641))
-* **dol:** label BNR2 banner slots English through Dutch ([0b87ba5](https://github.com/DevYukine/rom-converto/commit/0b87ba522839d763d54b7a840c25b27cb4dae35f))
-* **fds:** label the 16-byte header as FDS header instead of fwNES ([2b7924a](https://github.com/DevYukine/rom-converto/commit/2b7924a51560ec352a7a374ca349e0db65a285ca))
-* **gui:** refuse updates while jobs run and clean up a failed portable swap ([f31604e](https://github.com/DevYukine/rom-converto/commit/f31604eb4be555e3f0e135858fe0488a25148846))
-* **hash:** check cancellation before every read ([abd1443](https://github.com/DevYukine/rom-converto/commit/abd144371455f9bfc67d99ccb69ab424d378d892))
-* **lib:** use as_chunks for constant chunk sizes ([c0d23b9](https://github.com/DevYukine/rom-converto/commit/c0d23b9a88d75a7a4176d64ba47eb2c8f0b01290))
-* **lib:** write outputs with the default file mode ([2ca4591](https://github.com/DevYukine/rom-converto/commit/2ca4591c3beaf52515df8e157eceea47d13087e8))
-* **organize:** delete sources only when the output exists and keep writing playlists after one fails ([55e19d1](https://github.com/DevYukine/rom-converto/commit/55e19d12bd5bca9d66a61f61d39463c71cb6a969))
-* **organize:** keep files that are also outputs or inputs under another path spelling ([fd544d4](https://github.com/DevYukine/rom-converto/commit/fd544d4e5522fdf35e16449119dcbbbaac327e4a))
-* **runner:** keep outputs that cannot be verified under overwrite-invalid ([abd442b](https://github.com/DevYukine/rom-converto/commit/abd442b95052976ac4aa5f19d73390b07ade3727))
-* **rvz:** reject truncated and malformed RVZ containers ([a7f795c](https://github.com/DevYukine/rom-converto/commit/a7f795c1cc98e0a7130ad23d98c3e4d7a644fc0d))
-* **wup:** refuse title file names that would write outside the output folder ([9d9d13c](https://github.com/DevYukine/rom-converto/commit/9d9d13c6f4f7b128d33cbf6df9ba17f79acf0226))
-
-
-### Features
-
-* **dat:** parse regions, languages and release types from DAT names ([3a86af5](https://github.com/DevYukine/rom-converto/commit/3a86af5a6dd8603cba9e0ab67f25adf09d885206))
-* **gui:** update installed and portable copies with the package they run on every platform ([c7665a6](https://github.com/DevYukine/rom-converto/commit/c7665a6aafe162f313e7dc08523f6af933552fcc))
-* **organize:** add filters, best release per game, letter folders, patching and clean ([d344c52](https://github.com/DevYukine/rom-converto/commit/d344c52b1059032ce8568323366258bfc9e4588a))
-* **organize:** sort a rom library into per-console folders and compress each file into its best format across lib, cli and gui ([3329129](https://github.com/DevYukine/rom-converto/commit/33291290c72d578f7c4546f4227c499f57a45cea))
-* **patch:** apply IPS, UPS, BPS, APS, PPF, RUP and VCDIFF patches ([fe5b955](https://github.com/DevYukine/rom-converto/commit/fe5b9552ffc539b9dbdd2c9151afe72606a3fe9d))
-* **template:** add frontend folder, DAT and input folder tokens ([d03f79e](https://github.com/DevYukine/rom-converto/commit/d03f79e8f9459089f2cdd0af1991937f02720fc0))
-* **wup:** convert wud disc images to wux and back across lib, cli, gui and ffi ([3eefd94](https://github.com/DevYukine/rom-converto/commit/3eefd9462572b152c2cf1013b3297bcacfa49eb2))
-* **zip:** write and validate TorrentZip and RVZSTD archives ([0a01859](https://github.com/DevYukine/rom-converto/commit/0a018599f0fd97218d7aa0c537e90fee2d28e8d7))
-
-
-### Performance Improvements
-
-* **cartridges:** header range reads and streamed checksums ([c84c38a](https://github.com/DevYukine/rom-converto/commit/c84c38a943067ff67156c4d9c99628dc437679c1))
-* **chd,cso:** map-only open, extent checks, streamed oversized blocks ([d5fa8a4](https://github.com/DevYukine/rom-converto/commit/d5fa8a4d2a1807d0fccf9086f504ab599266199a))
-* **ctr:** inspect z3ds files through the seek table and read only the exefs icon instead of decompressing the whole rom ([635ed59](https://github.com/DevYukine/rom-converto/commit/635ed591f3c429756e788216bad9f50a4634141b))
-* **ctr:** stream cia decrypt and z3ds frames ([813ebfb](https://github.com/DevYukine/rom-converto/commit/813ebfbab11248e548dd34a8bd276c67f587eb6a))
-* **dat:** paged library scans ([6efd41d](https://github.com/DevYukine/rom-converto/commit/6efd41d79e149eb6cf753f2332373854e905e5df))
-* **disc:** stream rvz, wia, gcz and nkit within bounded buffers ([8fe4bdb](https://github.com/DevYukine/rom-converto/commit/8fe4bdb0374a993ee9b2cd5d84455e9a842e4afe))
-* **hash:** compute CRC32 with a slice-by-16 table ([072ea97](https://github.com/DevYukine/rom-converto/commit/072ea97eac7df502ee624527fbe88d237ccb657e))
-* **microsoft:** parse xbe, xex and xdbf by range ([8187f57](https://github.com/DevYukine/rom-converto/commit/8187f57ff8c29c51db9b9492a18d287edaef922d))
-* **nx:** bound ncz decoding and validate tables before allocating ([50d1a3c](https://github.com/DevYukine/rom-converto/commit/50d1a3c0f21dbc2eb0d04d0c6de846bf32c77793))
-* **sony:** batched pkg item reads ([4254135](https://github.com/DevYukine/rom-converto/commit/42541352a3e1dcda18109d93f03ad90d2abf4604))
-* **util:** budgeted worker admission and bounded group reader ([f494dac](https://github.com/DevYukine/rom-converto/commit/f494dacbd19eccefe1eb91ac1680350bcdad422e))
-* **wup:** decrypt by range and stream titles into wua ([34d6133](https://github.com/DevYukine/rom-converto/commit/34d613346a5aebb06f2c9e6954138ceed0d7adc9))
-* **zar:** bound writer buffers and reorder queue ([08b007b](https://github.com/DevYukine/rom-converto/commit/08b007b093374617f2a57a40a3da65f1e606b6fb))
-
-
-
-# [0.22.0](https://github.com/DevYukine/rom-converto/compare/v0.21.0...v0.22.0) (2026-09-11)
-
-
-### Features
-
-* **chd:** inspect CHD v1-v4 and migrate them to v5 across lib, CLI and GUI ([6cfa287](https://github.com/DevYukine/rom-converto/commit/6cfa2870fcb5b74fab64b180114fa868b0162488))
-* **ctr:** add a trim option to cia to 3ds conversion and size the free space check from the real cci output ([008d80e](https://github.com/DevYukine/rom-converto/commit/008d80eef5ca69440f9ba8010fe57b5aa74dbaa6))
-* **gui:** add disc conversion logo ([b8799f1](https://github.com/DevYukine/rom-converto/commit/b8799f1f304deddf84499d38cd75d6cf61562f1e))
-* **gui:** count files instead of bytes on the dat scan bar, add rate, eta, phases, relative paths, filtering and a virtual result list ([933fa9e](https://github.com/DevYukine/rom-converto/commit/933fa9e24c9ca58012c05d0738c12d7b57ce26a8))
-* **gui:** show an update notice with periodic checks and harden the cli self-update swap ([3eb004f](https://github.com/DevYukine/rom-converto/commit/3eb004f215071b90d181e9666c0d77c49dccbeb7))
-* **nx:** merge and split nsp/xci into super containers ([c07c464](https://github.com/DevYukine/rom-converto/commit/c07c464a574f79c766cf9b84166c747b2eea3ee2))
-* **runner:** route the cli and gui through the lib runner, add the missing ops and consolidated dat logic, generate gui types from rust and fold dat pages plus verify-after results into the gui registry ([c1ccd2e](https://github.com/DevYukine/rom-converto/commit/c1ccd2e711facef1abc096c350e1885113d574c1))
-* **sony:** inspect ps4 and ps5 pkg files without keys and label ps3 pkg content types across lib, cli and gui ([1e78d0e](https://github.com/DevYukine/rom-converto/commit/1e78d0eb617461ed8a1f2aaf5052ce8de7fcf37c))
-* **xenon:** convert xbox 360 disc images to games on demand containers ([ea2d52f](https://github.com/DevYukine/rom-converto/commit/ea2d52f30e70ae11ab2aacef9a650e9f0f719595))
 
 
 

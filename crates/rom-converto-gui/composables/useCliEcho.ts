@@ -120,6 +120,9 @@ export function buildCliCommand(payload: Record<string, unknown>): string {
 		tokens.push(quote(request.input));
 	}
 
+	// Like inputs, patch_file is rendered by name: the second positional of patch apply.
+	if (typeof options.patch_file === "string" && options.patch_file) tokens.push(quote(options.patch_file));
+
 	const output = request.output;
 	if (output && !options.output_template) {
 		const kind = manifest.output[operation];
@@ -131,6 +134,9 @@ export function buildCliCommand(payload: Record<string, unknown>): string {
 	for (const field of opFlags) {
 		const def = manifest.flags[field];
 		if (!def) continue;
+		// On conversion commands the CLI's --verify-after only gates
+		// --delete-source, so a verify-only page run has no CLI spelling.
+		if (field === "verify_after" && opFlags.includes("delete_source") && options.delete_source !== true) continue;
 		const token = flagToken(def, options[field]);
 		if (token) tokens.push(token);
 	}

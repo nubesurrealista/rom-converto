@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { buildCliCommand, setWindowsQuoting } from "~/composables/useCliEcho";
 import { toolOps } from "./tools";
-import type { OpDef, OpStore, StagedItem } from "./types";
+import { combinedArgs, type OpDef, type OpStore, type StagedItem } from "./types";
 
 // The POSIX-quote expectations below must not depend on the host OS.
 beforeEach(() => {
@@ -166,6 +166,57 @@ describe("tool output rows", () => {
 	});
 });
 
+describe("patch apply page", () => {
+	it("sends the selected patch and names the copy beside the ROM", () => {
+		const payload = argsFor("patch-apply", "/roms/Game.sfc", (store) => {
+			store.patchFile = "/patches/Hack v1.2.bps";
+			store.onConflict = "overwrite";
+		});
+		expect(payload.request.operation).toBe("patch.apply");
+		expect(payload.request.input).toBe("/roms/Game.sfc");
+		expect(payload.request.output).toBe("/roms/Hack v1.2.sfc");
+		expect(payload.request.options.patch_file).toBe("/patches/Hack v1.2.bps");
+		expect(payload.request.options.on_conflict).toBe("overwrite");
+	});
+
+	it("keeps the patch name inside the selected output directory", () => {
+		const payload = argsFor("patch-apply", "/roms/Game.sfc", (store) => {
+			store.patchFile = "/patches/Hack v1.2.bps";
+			store.outputDir = "/out";
+		});
+		expect(payload.request.output).toBe("/out/Hack v1.2.sfc");
+		const def = defByStoreId["patch-apply"]!;
+		expect(def.deriveOutput!("/roms/Game.sfc", def.useStore())).toBe("/out/Hack v1.2.sfc");
+	});
+
+	it("leaves the output unset until a patch is selected", () => {
+		const payload = argsFor("patch-apply", "/roms/Game.sfc", (store) => {
+			store.patchFile = "";
+		});
+		expect(payload.request.output).toBeNull();
+	});
+
+	// An explicit output beside a template is rejected by the runner, so a
+	// templated job must leave the name to it.
+	it("hands a templated name to the runner instead of sending an output", () => {
+		const payload = argsFor("patch-apply", "/roms/Game.sfc", (store) => {
+			store.patchFile = "/patches/Hack v1.2.bps";
+			store.outputDir = "/out";
+			store.outputTemplate = "{basename}.{ext}";
+		});
+		expect(payload.request.output).toBeNull();
+		expect(payload.request.options.output_template).toBe("{basename}.{ext}");
+		expect(payload.request.options.output_dir).toBe("/out");
+	});
+
+	it("offers xdelta3 and xd3 patches in the picker", () => {
+		const def = defByStoreId["patch-apply"]!;
+		const field = def.fields.find((f) => f.key === "patchFile")!;
+		if (field.kind !== "file") throw new Error("Expected a file field");
+		expect(field.filters?.[0]?.extensions).toEqual(expect.arrayContaining(["xdelta3", "xd3"]));
+	});
+});
+
 describe("ctr bundle pages", () => {
 	const items = [item("/roms/update.cia"), { ...item("/roms/game.cci"), id: "t2" }];
 
@@ -217,3 +268,267 @@ describe("ctr bundle pages", () => {
 	});
 });
 
+
+describe("nx merge input modes", () => {
+	const def = defByStoreId["nx-merge"]!;
+
+	function gameFolders(store: OpStore) {
+		const field = def.fields.find((f) => f.key === "inputMode")!;
+		if (field.kind !== "segmented") throw new Error("Expected a segmented field");
+		store.inputMode = "folders";
+		field.onSet?.(store);
+	}
+
+	it("merges every staged file into one job in Files mode", () => {
+		const store = def.useStore();
+		const items = [item("/lib/base.nsp"), { ...item("/lib/update.nsp"), id: "t2" }];
+		const payload = combinedArgs(def, store, items, "t1")!;
+		expect(payload.request.input).toBe("/lib/base.nsp");
+		expect(payload.request.output).toBe("/lib/base (Merged).nsp");
+		expect(payload.request.options.inputs).toEqual(["/lib/base.nsp", "/lib/update.nsp"]);
+	});
+
+	it("runs each game folder as its own job named after the folder", () => {
+		const store = def.useStore();
+		store.output = "picked.nsp";
+		store.onConflict = "overwrite";
+		gameFolders(store);
+		expect(store.onConflict).toBe("skip");
+		expect(combinedArgs(def, store, [item("/base/Game A"), { ...item("/base/Game B"), id: "t2" }], "t1")).toBeNull();
+
+		const beside = def.buildArgs(store, item("/base/Game A"), "t1").request;
+		expect(beside.operation).toBe("nx.merge");
+		expect(beside.input).toBe("/base/Game A");
+		expect(beside.output).toBeNull();
+		expect(beside.options).not.toHaveProperty("inputs");
+		expect(beside.options.output_dir).toBeNull();
+		expect(beside.options.on_conflict).toBe("skip");
+		expect(def.deriveOutput!("/base/Game A", store)).toBe("/base/Game A (Merged).nsp");
+
+		store.outputDir = "/out";
+		const placed = def.buildArgs(store, item("/base/Game A"), "t1");
+		expect(placed.request.options.output_dir).toBe("/out");
+		expect(def.deriveOutput!("/base/Game A", store)).toBe("/out/Game A (Merged).nsp");
+		expect(def.outputRows.find((r) => r.kind === "save")!.display(store)).toBe("");
+
+		const echo = buildCliCommand(placed);
+		expect(echo).toContain("nx merge '/base/Game A'");
+		expect(echo).toContain("--on-conflict skip");
+		expect(echo).not.toContain("--output ");
+	});
+});
+
+describe("nx extract", () => {
+	function extract(mutate: (store: OpStore) => void) {
+		const def = defByStoreId["nx-extract"]!;
+		const store = def.useStore();
+		mutate(store);
+		return def.buildArgsAll!(store, [item("/lib/a.nsp"), item("/lib/b.nsp")], "t1");
+	}
+
+	it("sends neither romfs nor exefs when both toggles are on", () => {
+		const { request } = extract(() => {});
+		expect(request.operation).toBe("nx.extract");
+		expect(request.input).toBe("/lib/a.nsp");
+		expect(request.output).toBe("/lib/a");
+		expect(request.options.inputs).toEqual(["/lib/a.nsp", "/lib/b.nsp"]);
+		expect(request.options).not.toHaveProperty("romfs");
+		expect(request.options).not.toHaveProperty("exefs");
+	});
+
+	it("sends only the toggle that is on", () => {
+		const romfs = extract((s) => {
+			s.romfs = true;
+			s.exefs = false;
+		}).request.options;
+		expect(romfs).toMatchObject({ romfs: true });
+		expect(romfs).not.toHaveProperty("exefs");
+
+		const exefs = extract((s) => {
+			s.romfs = false;
+			s.exefs = true;
+		}).request.options;
+		expect(exefs).toMatchObject({ exefs: true });
+		expect(exefs).not.toHaveProperty("romfs");
+	});
+
+	it("passes keys, output directory and a non-rename conflict", () => {
+		const { request } = extract((s) => {
+			s.keys = "/k/prod.keys";
+			s.outputDir = "/out";
+			s.onConflict = "rename";
+		});
+		expect(request.output).toBe("/out");
+		expect(request.options.keys).toBe("/k/prod.keys");
+		expect(request.options.on_conflict).toBe("error");
+	});
+
+	it("blocks the run only when both toggles are off", () => {
+		const def = defByStoreId["nx-extract"]!;
+		const store = def.useStore();
+		store.romfs = false;
+		store.exefs = false;
+		expect(def.runBlocked!(store)).toBe("Turn on RomFS or ExeFS to extract.");
+		store.exefs = true;
+		expect(def.runBlocked!(store)).toBeNull();
+		store.romfs = true;
+		expect(def.runBlocked!(store)).toBeNull();
+	});
+
+	it("explains the empty selection once, under the last toggle", () => {
+		const def = defByStoreId["nx-extract"]!;
+		const store = def.useStore();
+		store.romfs = false;
+		store.exefs = false;
+		const notes = () => def.fields.map((f) => (f.kind === "toggle" ? f.note?.(store) || null : undefined));
+		expect(notes().filter((n) => n !== undefined)).toEqual([null, "Turn on RomFS or ExeFS to extract."]);
+		store.exefs = true;
+		expect(notes().filter(Boolean)).toEqual([]);
+	});
+
+	it("accepts archives like the other Switch tools", () => {
+		const def = defByStoreId["nx-extract"]!;
+		expect(def.acceptedExts).toEqual(expect.arrayContaining(["nsp", "xci", "nsz", "xcz", "zip", "7z"]));
+		expect(def.browseFilters?.[0]?.extensions).toEqual(def.acceptedExts);
+	});
+});
+
+describe("cdn to cia page archive input", () => {
+	const cdn = defByStoreId["ctr-cdn-to-cia"]!;
+
+	it("offers archives in the browse filters but keeps a dropped folder one item", () => {
+		const extensions = (cdn.browseFilters ?? []).flatMap((filter) => filter.extensions);
+		expect(extensions).toEqual(expect.arrayContaining(["zip", "7z", "rar", "tar"]));
+		expect(cdn.acceptedExts).toEqual([]);
+	});
+
+	it("sends an archive as a single title even with Recursive on", () => {
+		const payload = argsFor("ctr-cdn-to-cia", "/lib/Game.zip", (s) => {
+			s.recursive = true;
+		});
+		expect(payload.request.operation).toBe("ctr.cdn_to_cia");
+		expect(payload.request.input).toBe("/lib/Game.zip");
+		expect(payload.request.options.recursive).toBe(false);
+	});
+
+	it("derives the archive stem output even with Recursive on", () => {
+		const store = cdn.useStore();
+		store.recursive = true;
+		expect(cdn.deriveOutput!("/lib/Game.zip", store)).toMatch(/\/lib\/Game\.cia$/);
+	});
+
+	it("keeps Recursive for a folder", () => {
+		const payload = argsFor("ctr-cdn-to-cia", "/lib/titles", (s) => {
+			s.recursive = true;
+		});
+		expect(payload.request.options.recursive).toBe(true);
+	});
+
+	it("names the output after the archive stem", () => {
+		const store = cdn.useStore();
+		store.recursive = false;
+		expect(cdn.deriveOutput!("/lib/Game.zip", store)).toMatch(/\/lib\/Game\.cia$/);
+	});
+});
+
+describe("cdn to wua page", () => {
+	const wua = defByStoreId["wup-cdn-to-wua"]!;
+
+	it("offers archives in the browse filters but keeps a dropped folder one item", () => {
+		const extensions = (wua.browseFilters ?? []).flatMap((filter) => filter.extensions);
+		expect(extensions).toEqual(expect.arrayContaining(["zip", "7z", "rar", "tar"]));
+		expect(wua.acceptedExts).toEqual([]);
+	});
+
+	it("sends an archive as a single title even with Recursive on", () => {
+		const payload = argsFor("wup-cdn-to-wua", "/lib/Game.zip", (s) => {
+			s.recursive = true;
+		});
+		expect(payload.request.operation).toBe("wup.cdn_to_wua");
+		expect(payload.request.input).toBe("/lib/Game.zip");
+		expect(payload.request.options.recursive).toBe(false);
+	});
+
+	it("names the output after the archive stem even with Recursive on", () => {
+		const store = wua.useStore();
+		store.recursive = true;
+		expect(wua.deriveOutput!("/lib/Game.zip", store)).toMatch(/\/lib\/Game\.wua$/);
+	});
+
+	it("echoes the wup cdn-to-wua command with the flags that are set", () => {
+		const folder = buildCliCommand(argsFor("wup-cdn-to-wua", "/lib/titles", (s) => {
+			s.recursive = true;
+			s.cleanup = true;
+			s.outputDir = "/out";
+		}));
+		expect(folder).toContain("rom-converto wup cdn-to-wua");
+		expect(folder).toMatch(/ (-R|--recursive)( |$)/);
+		expect(folder).toMatch(/ (-C|--cleanup)( |$)/);
+		expect(folder).toContain("--output-dir /out");
+
+		const archive = buildCliCommand(argsFor("wup-cdn-to-wua", "/lib/Game.zip", (s) => {
+			s.recursive = true;
+		}));
+		expect(archive).toContain("rom-converto wup cdn-to-wua");
+		expect(archive).not.toMatch(/ (-R|--recursive)( |$)/);
+	});
+
+	it("keeps Recursive for a folder", () => {
+		const payload = argsFor("wup-cdn-to-wua", "/lib/titles", (s) => {
+			s.recursive = true;
+		});
+		expect(payload.request.operation).toBe("wup.cdn_to_wua");
+		expect(payload.request.options.recursive).toBe(true);
+	});
+});
+
+describe("cdn to wad page", () => {
+	const wad = defByStoreId["rvl-cdn-to-wad"]!;
+
+	it("offers archives in the browse filters but keeps a dropped folder one item", () => {
+		const extensions = (wad.browseFilters ?? []).flatMap((filter) => filter.extensions);
+		expect(extensions).toEqual(expect.arrayContaining(["zip", "7z", "rar", "tar"]));
+		expect(wad.acceptedExts).toEqual([]);
+	});
+
+	it("sends an archive as a single title even with Recursive on", () => {
+		const payload = argsFor("rvl-cdn-to-wad", "/lib/Game.zip", (s) => {
+			s.recursive = true;
+		});
+		expect(payload.request.operation).toBe("rvl.cdn_to_wad");
+		expect(payload.request.input).toBe("/lib/Game.zip");
+		expect(payload.request.options.recursive).toBe(false);
+	});
+
+	it("names the output after the archive stem even with Recursive on", () => {
+		const store = wad.useStore();
+		store.recursive = true;
+		expect(wad.deriveOutput!("/lib/Game.zip", store)).toMatch(/\/lib\/Game\.wad$/);
+	});
+
+	it("echoes the rvl cdn-to-wad command with the flags that are set", () => {
+		const folder = buildCliCommand(argsFor("rvl-cdn-to-wad", "/lib/titles", (s) => {
+			s.recursive = true;
+			s.cleanup = true;
+			s.outputDir = "/out";
+		}));
+		expect(folder).toContain("rom-converto rvl cdn-to-wad");
+		expect(folder).toMatch(/ (-R|--recursive)( |$)/);
+		expect(folder).toMatch(/ (-C|--cleanup)( |$)/);
+		expect(folder).toContain("--output-dir /out");
+
+		const archive = buildCliCommand(argsFor("rvl-cdn-to-wad", "/lib/Game.zip", (s) => {
+			s.recursive = true;
+		}));
+		expect(archive).toContain("rom-converto rvl cdn-to-wad");
+		expect(archive).not.toMatch(/ (-R|--recursive)( |$)/);
+	});
+
+	it("keeps Recursive for a folder", () => {
+		const payload = argsFor("rvl-cdn-to-wad", "/lib/titles", (s) => {
+			s.recursive = true;
+		});
+		expect(payload.request.operation).toBe("rvl.cdn_to_wad");
+		expect(payload.request.options.recursive).toBe(true);
+	});
+});

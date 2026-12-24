@@ -1,12 +1,12 @@
 use crate::commands::chd::{ChdCodecList, parse_chd_codecs};
 use crate::commands::info_command::InfoCommand;
-use crate::commands::{BatchArgs, ConflictArgs, OutputArgs};
+use crate::commands::{BatchArgs, ConflictArgs, OutputArgs, SourceArgs};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 use crate::commands::support::{
     ALL_IMAGE_EXTS, DispatchCtx, disc_mode_name, maybe_log_dvd_codec_tip, require_dir,
-    require_info_input, require_input, resolve_chd_codecs, resolved_dvd_mode,
+    require_input, resolve_chd_codecs, resolved_dvd_mode,
 };
 use crate::util::{ensure_input_exists, resolve_policy};
 use crate::{batch, config, info_print};
@@ -79,6 +79,9 @@ pub struct CompressCommand {
 
     #[command(flatten)]
     pub batch: BatchArgs,
+
+    #[command(flatten)]
+    pub source: SourceArgs,
 }
 
 /// Decompress a CSO, ZSO, or DAX container back to a plain ISO
@@ -116,6 +119,9 @@ pub struct DecompressCommand {
 
     #[command(flatten)]
     pub batch: BatchArgs,
+
+    #[command(flatten)]
+    pub source: SourceArgs,
 }
 
 /// Compress a CSO, ZSO, or DAX straight to a CHD, through a temporary ISO
@@ -247,6 +253,7 @@ pub async fn run(command: CsoCommands, ctx: DispatchCtx<'_>) -> Result<()> {
             });
             options.format = Some(cso_format_name(cmd.format).to_string());
             options.block_size = cmd.block_size.or(eff.block_size);
+            cmd.source.apply(&mut options);
             batch::run(
                 &run,
                 "cso.compress",
@@ -259,7 +266,7 @@ pub async fn run(command: CsoCommands, ctx: DispatchCtx<'_>) -> Result<()> {
         CsoCommands::Decompress(cmd) => {
             let eff = &effective.cso;
             require_input(&cmd.input, cmd.recursive)?;
-            let options = RunOptions::from(batch::Common {
+            let mut options = RunOptions::from(batch::Common {
                 recursive: cmd.recursive,
                 output_dir: cmd.out.output_dir.or_else(|| eff.output_dir.clone()),
                 output_template: cmd.out.output_template,
@@ -272,6 +279,7 @@ pub async fn run(command: CsoCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 ),
                 skip_space_check,
             });
+            cmd.source.apply(&mut options);
             batch::run(
                 &run,
                 "cso.decompress",
@@ -295,8 +303,11 @@ pub async fn run(command: CsoCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 .await?
             } else {
                 ensure_input_exists(&cmd.input)?;
-                let resolved =
-                    rom_converto_lib::util::resolve_input(&cmd.input, &["cso", "zso", "dax"])?;
+                let resolved = rom_converto_lib::util::resolve_input(
+                    &cmd.input,
+                    &["cso", "zso", "dax"],
+                    &cancel,
+                )?;
                 verify_cso(
                     &progress,
                     resolved.path().to_path_buf(),
@@ -347,17 +358,13 @@ pub async fn run(command: CsoCommands, ctx: DispatchCtx<'_>) -> Result<()> {
             .await?;
         }
         CsoCommands::Info(cmd) => {
-            if cmd.keys.is_some() {
-                anyhow::bail!("--keys is only supported by nx, wup, and ps3 info");
-            }
             if cmd.save_icon.is_some() {
                 anyhow::bail!(
                     "--save-icon is not supported for cso: the format has no embedded artwork"
                 );
             }
-            let input = require_info_input(&cmd.input)?;
-            ensure_input_exists(input)?;
-            let resolved = rom_converto_lib::util::resolve_input(input, ALL_IMAGE_EXTS)?;
+            let input = cmd.prepared_input(None)?;
+            let resolved = rom_converto_lib::util::resolve_input(input, ALL_IMAGE_EXTS, &cancel)?;
             let info = rom_converto_lib::cso::info::read_info(resolved.path())?;
             info_print::print(&rom_converto_lib::info::InfoResult::Cso(info), cmd.json)?;
         }

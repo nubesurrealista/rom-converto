@@ -3,6 +3,7 @@ import { createPinia, setActivePinia } from "pinia";
 import { registeredCommands, runOptionKeys } from "../source-parsers";
 import { buildCliCommand, setWindowsQuoting } from "~/composables/useCliEcho";
 import { allOpDefs, opCommand } from "./index";
+import { unpackDir } from "./nx-archive";
 import { pageEchoArgs, type OpStore, type RunPayload, type StagedItem } from "./types";
 
 const ITEM: StagedItem = {
@@ -43,10 +44,27 @@ describe("op registry", () => {
 		expect(templated.request.options.output_dir).toBe("/roms");
 	});
 
+	it("writes PS1 game folders straight into a picked folder, like the CLI", () => {
+		const def = defs.find((def) => def.storeId === "psx-to-pbp")!;
+		const item = { ...ITEM, path: "/roms/Game.cue.zip" };
+		const store = def.useStore();
+		expect(def.buildArgs(store, item, "task-1").request.output).toBe("/roms/Game_psp");
+		store.outputDir = "/Volumes/PSP/PSP/GAME/";
+		expect(def.buildArgs(store, item, "task-1").request.output).toBe("/Volumes/PSP/PSP/GAME/");
+		expect(def.deriveOutput?.(item.path, store)).toBe("/Volumes/PSP/PSP/GAME/");
+	});
+
+	// A dropped folder holds the playlist and its own cues, which would build each disc twice.
+	it("stops the PS1 page from scanning dropped folders", () => {
+		const def = defs.find((def) => def.storeId === "psx-to-pbp")!;
+		expect(def.scanFolders).toBe(false);
+	});
+
 	it("never sends rename for pages whose output is a directory", () => {
 		for (const id of [
 			"ctr-unbundle",
 			"nx-split",
+			"nx-extract",
 			"wup-decrypt",
 			"xenon-convert",
 			"xbox-extract",
@@ -148,6 +166,24 @@ describe("nx decrypt page args", () => {
 	});
 });
 
+describe("nx firmware decrypt page args", () => {
+	beforeEach(() => setActivePinia(createPinia()));
+
+	it("lets the runner name the output and carries keys, directory and conflict", () => {
+		const def = defs.find((def) => def.storeId === "nx-firmware-decrypt")!;
+		const store = def.useStore();
+		store.keys = "/k/prod.keys";
+		store.outputDir = "/out";
+		store.onConflict = "overwrite";
+		const request = def.buildArgs(store, { ...ITEM, path: "/fw/Firmware 23.0.1" }, "task-1").request;
+		expect(request.operation).toBe("nx.decrypt_firmware");
+		expect(request.output).toBeNull();
+		expect(request.options.keys).toBe("/k/prod.keys");
+		expect(request.options.output_dir).toBe("/out");
+		expect(request.options.on_conflict).toBe("overwrite");
+	});
+});
+
 describe("archive outputs on runner-derived pages", () => {
 	// Each case mutates the shared op store, so every case starts fresh.
 	const cases: Array<[string, string, string]> = [
@@ -182,6 +218,18 @@ describe("archive outputs on runner-derived pages", () => {
 		const directed = def.buildArgs(def.useStore(), archive, "task-1").request;
 		expect(directed.output, storeId).toBeNull();
 		expect(directed.options.output_dir, storeId).toBe("/out");
+	});
+});
+
+describe("ctr compress page args", () => {
+	beforeEach(() => setActivePinia(createPinia()));
+
+	it("sends the Decrypt toggle with the compress payload", () => {
+		const def = defs.find((def) => def.storeId === "ctr-compress")!;
+		const store = def.useStore();
+		expect(def.buildArgs(store, ITEM, "task-1").request.options.decrypt).toBe(false);
+		store.decrypt = true;
+		expect(def.buildArgs(store, ITEM, "task-1").request.options.decrypt).toBe(true);
 	});
 });
 
@@ -234,5 +282,277 @@ describe("the PSP / PS2 convert page routes by extension", () => {
 		expect(payload.request.operation).toBe(operation);
 		expect(payload.request.output).toBe(output);
 		expect(buildCliCommand(payload)).toMatch(new RegExp(`^${echo}\\b`));
+	});
+});
+
+describe("disc convert page args", () => {
+	beforeEach(() => {
+		setActivePinia(createPinia());
+		setWindowsQuoting(false);
+	});
+
+	it.each(["dol", "rvl"])("defaults %s to ISO without sending unset options", (console) => {
+		const def = defs.find((def) => def.storeId === `${console}-convert`)!;
+		const store = def.useStore();
+		expect(store.format).toBe("iso");
+		expect(store.level).toBeNull();
+		expect(store.skipVerify).toBe(false);
+		const payload = def.buildArgs(store, { ...ITEM, path: "/roms/game.nkit.gcz" }, "task-1");
+		expect(payload.request.operation).toBe(`${console}.convert`);
+		expect(payload.request.output).toBe("/roms/game.iso");
+		expect(payload.request.options.format).toBe("iso");
+		for (const key of ["level", "chunk_size", "block_size", "compression", "skip_verify"]) {
+			expect(payload.request.options).not.toHaveProperty(key);
+		}
+	});
+
+	it.each([
+		["dol", "iso"], ["dol", "gcz"], ["dol", "rvz"],
+		["rvl", "iso"], ["rvl", "wbfs"], ["rvl", "gcz"], ["rvl", "wia"], ["rvl", "rvz"],
+	])("derives and echoes %s conversion to %s", (console, format) => {
+		const def = defs.find((def) => def.storeId === `${console}-convert`)!;
+		const store = def.useStore();
+		store.format = format;
+		const payload = def.buildArgs(store, { ...ITEM, path: "/roms/game.nkit.iso" }, "task-1");
+		expect(payload.request.output).toBe(`/roms/game.${format}`);
+		expect(payload.request.options.format).toBe(format);
+		const echo = buildCliCommand(payload);
+		expect(echo).toMatch(new RegExp(`^rom-converto ${console} convert\\b`));
+		expect(echo).toContain(`--format ${format}`);
+		expect(echo).not.toContain("--level");
+	});
+
+	it.each([["dol", "rvz", 22], ["rvl", "rvz", 10], ["rvl", "wia", 0]])(
+		"sends a typed level for %s %s",
+		(console, format, level) => {
+			const def = defs.find((def) => def.storeId === `${console}-convert`)!;
+			const store = def.useStore();
+			store.format = format;
+			expect(def.buildArgs(store, ITEM, "task-1").request.options).not.toHaveProperty("level");
+			store.level = level;
+			const payload = def.buildArgs(store, ITEM, "task-1");
+			expect(payload.request.options.level).toBe(level);
+			expect(buildCliCommand(payload)).toContain(`--level ${level}`);
+			store.level = null;
+			expect(def.buildArgs(store, ITEM, "task-1").request.options).not.toHaveProperty("level");
+		},
+	);
+
+	it("only sends compression settings that apply to the selected format", () => {
+		const def = defs.find((def) => def.storeId === "rvl-convert")!;
+		const store = def.useStore();
+		store.compression = "lzma2";
+		store.level = 6;
+		store.chunkSize = 262144;
+		store.blockSize = 131072;
+		store.skipVerify = true;
+		for (const format of ["iso", "wbfs", "gcz", "wia", "rvz"]) {
+			store.format = format;
+			const payload = def.buildArgs(store, ITEM, "task-1");
+			const options = payload.request.options;
+			expect("level" in options).toBe(format === "rvz" || format === "wia");
+			expect("chunk_size" in options).toBe(format === "rvz");
+			expect("block_size" in options).toBe(format === "gcz");
+			expect("compression" in options).toBe(format === "wia");
+			if (format === "wia") {
+				expect(options.compression).toBe("lzma2");
+				expect(buildCliCommand(payload)).toContain("--compression lzma2");
+			}
+			expect(options.skip_verify).toBe(true);
+			expect(buildCliCommand(payload)).toContain("--skip-verify");
+		}
+	});
+
+	it.each([
+		["dol", ["iso", "gcm", "rvz", "gcz"]],
+		["rvl", ["iso", "wbfs", "rvz", "gcz", "wia"]],
+	] as const)("accepts %s disc images and archives", (console, images) => {
+		const def = defs.find((def) => def.storeId === `${console}-convert`)!;
+		const archives = ["zip", "7z", "rar", "tar", "tgz", "gz"];
+		expect(def.acceptedExts).toHaveLength(images.length + archives.length);
+		expect(def.acceptedExts).toEqual(expect.arrayContaining([...images, ...archives]));
+	});
+
+	it("omits unset WIA compression, including after clearing a selection", () => {
+		const def = defs.find((def) => def.storeId === "rvl-convert")!;
+		const store = def.useStore();
+		store.format = "wia";
+		expect(store.compression).toBeNull();
+		expect(def.buildArgs(store, ITEM, "task-1").request.options).not.toHaveProperty("compression");
+		store.compression = "bzip2";
+		expect(def.buildArgs(store, ITEM, "task-1").request.options.compression).toBe("bzip2");
+		const field = def.fields.find((field) => field.key === "compression")!;
+		expect(field.kind).toBe("select");
+		if (field.kind !== "select") throw new Error("Expected a select field");
+		store.compression = field.options.find((option) => option.value === "")!.value;
+		expect(def.buildArgs(store, ITEM, "task-1").request.options).not.toHaveProperty("compression");
+	});
+
+	it.each([
+		["dol", "rvz", "gcz"],
+		["rvl", "rvz", "wia"],
+		["rvl", "wia", "rvz"],
+	])("clears the level when changing %s from %s to %s", (console, from, to) => {
+		const def = defs.find((def) => def.storeId === `${console}-convert`)!;
+		const store = def.useStore();
+		store.format = from;
+		store.level = 22;
+		const field = def.fields.find((field) => field.key === "format")!;
+		expect(field.kind).toBe("segmented");
+		if (field.kind !== "segmented") throw new Error("Expected a segmented field");
+		store.format = to;
+		field.onSet?.(store);
+		expect(store.level).toBeNull();
+		expect(def.buildArgs(store, ITEM, "task-1").request.options).not.toHaveProperty("level");
+	});
+
+	it("keeps output templates and directories on the runner-derived path", () => {
+		const def = defs.find((def) => def.storeId === "rvl-convert")!;
+		const store = def.useStore();
+		store.format = "wia";
+		store.outputDir = "/out";
+		store.outputTemplate = "{title}.{ext}";
+		const request = def.buildArgs(store, ITEM, "task-1").request;
+		expect(request.output).toBeNull();
+		expect(request.options.output_dir).toBe("/out");
+		expect(request.options.output_template).toBe("{title}.{ext}");
+	});
+});
+
+describe("disc extract verification options", () => {
+	beforeEach(() => {
+		setActivePinia(createPinia());
+		setWindowsQuoting(false);
+	});
+
+	it.each(["dol", "rvl"])("only sends skip_verify for %s when enabled", (console) => {
+		const def = defs.find((def) => def.storeId === `${console}-decompress`)!;
+		const store = def.useStore();
+		const field = def.fields.find((field) => field.key === "skipVerify")!;
+		expect(field.kind).toBe("toggle");
+		expect(def.buildArgs(store, ITEM, "task-1").request.options).not.toHaveProperty("skip_verify");
+		store[field.key] = true;
+		const payload = def.buildArgs(store, ITEM, "task-1");
+		expect(payload.request.options.skip_verify).toBe(true);
+		expect(buildCliCommand(payload)).toContain("--skip-verify");
+		store[field.key] = false;
+		expect(def.buildArgs(store, ITEM, "task-1").request.options).not.toHaveProperty("skip_verify");
+	});
+});
+
+describe("NUP / NX pages", () => {
+	beforeEach(() => {
+		setActivePinia(createPinia());
+		setWindowsQuoting(false);
+	});
+
+	const def = (storeId: string) => defs.find((def) => def.storeId === storeId)!;
+
+	it("echoes nx pack with every staged file of one game", () => {
+		const d = def("nx-pack");
+		const store = d.useStore();
+		store.format = "nx";
+		store.keys = "/k/prod.keys";
+		const items = [
+			{ ...ITEM, path: "/roms/Game.nsp" },
+			{ ...ITEM, path: "/roms/Game [upd].nsp" },
+		];
+		const payload = pageEchoArgs(d, store, items, items[0]!, "task-1");
+		expect(payload.request.operation).toBe("nx.pack");
+		expect(payload.request.output).toBe("/roms/Game.nx");
+		expect(payload.request.options).toMatchObject({ format: "nx", level: 3, inputs: items.map((i) => i.path) });
+		expect(buildCliCommand(payload)).toBe(
+			"rom-converto nx pack /roms/Game.nsp '/roms/Game [upd].nsp' --output /roms/Game.nx --format nx --keys /k/prod.keys --level 3 --on-conflict " +
+				`${store.onConflict}`,
+		);
+	});
+
+	it("names a folder input after the folder and honours the chosen file", () => {
+		const d = def("nx-pack");
+		const store = d.useStore();
+		expect(d.buildArgs(store, { ...ITEM, path: "/dumps/Game v1.0", dir: true }, "t").request.output).toBe("/dumps/Game v1.0.nup");
+		store.output = "Custom.nup";
+		store.outputDir = "/out";
+		expect(d.buildArgs(store, { ...ITEM, path: "/dumps/Game" }, "t").request.output).toBe("/out/Custom.nup");
+	});
+
+	it("echoes nx2 pack for one input without keys", () => {
+		const d = def("nx2-pack");
+		const store = d.useStore();
+		store.format = "nx";
+		const payload = d.buildArgs(store, { ...ITEM, path: "/dumps/Game2" }, "task-1");
+		expect(payload.request.operation).toBe("nx2.pack");
+		expect(payload.request.options).not.toHaveProperty("keys");
+		expect(payload.request.options).not.toHaveProperty("inputs");
+		expect(buildCliCommand(payload)).toMatch(/^rom-converto nx2 pack \/dumps\/Game2 --output \/dumps\/Game2\.nx --format nx --level 3 --on-conflict /);
+		expect(d.singleInput).toBe(true);
+	});
+
+	it.each([
+		["nx-unpack", "nx.unpack", "nx unpack"],
+		["nx2-unpack", "nx2.unpack", "nx2 unpack"],
+	])("echoes %s", (storeId, operation, command) => {
+		const d = def(storeId);
+		const store = d.useStore();
+		const payload = d.buildArgs(store, { ...ITEM, path: "/roms/Game.nx" }, "task-1");
+		expect(payload.request.operation).toBe(operation);
+		expect(payload.request.output).toBe("/roms/Game");
+		expect(buildCliCommand(payload)).toMatch(new RegExp(`^rom-converto ${command} /roms/Game\\.nx --output-dir /roms/Game --on-conflict `));
+		store.outputDir = "/out";
+		store.onConflict = "rename";
+		const placed = d.buildArgs(store, { ...ITEM, path: "/roms/Game.nup.zip" }, "task-1").request;
+		expect(placed.output).toBe("/out/Game");
+		expect(placed.options.on_conflict).not.toBe("rename");
+	});
+
+	it("echoes nx2 verify and lets Switch verify take NUP and NX", () => {
+		const d = def("nx2-verify");
+		expect(buildCliCommand(d.buildArgs(d.useStore(), { ...ITEM, path: "/roms/Game.nup" }, "task-1"))).toBe("rom-converto nx2 verify /roms/Game.nup");
+		expect(def("nx-verify").acceptedExts).toEqual(expect.arrayContaining(["nup", "nx"]));
+	});
+});
+
+describe("nx rebuild page", () => {
+	beforeEach(() => {
+		setActivePinia(createPinia());
+		setWindowsQuoting(false);
+	});
+
+	it("sends every staged file and echoes nx rebuild", () => {
+		const d = defs.find((def) => def.storeId === "nx-rebuild")!;
+		const store = d.useStore();
+		const items = [
+			{ ...ITEM, path: "/roms/A.nx" },
+			{ ...ITEM, path: "/roms/B.nx" },
+		];
+		store.onConflict = "skip";
+		const payload = pageEchoArgs(d, store, items, items[0]!, "task-1");
+		expect(payload.request.operation).toBe("nx.rebuild");
+		expect(payload.request.output).toBeNull();
+		expect(payload.request.options.inputs).toEqual(["/roms/A.nx", "/roms/B.nx"]);
+		expect(buildCliCommand(payload)).toBe("rom-converto nx rebuild /roms/A.nx /roms/B.nx --on-conflict skip");
+		store.outputDir = "/out";
+		store.onConflict = "rename";
+		const placed = d.buildArgsAll!(store, items, "task-1");
+		expect(placed.request.output).toBe("/out");
+		expect(placed.request.options.on_conflict).not.toBe("rename");
+		expect(buildCliCommand(placed)).toContain("--output-dir /out");
+	});
+});
+
+describe("nx unpackDir", () => {
+	it.each([
+		["/roms/Game.nx", "/roms/Game"],
+		["/roms/Game.nup.zip", "/roms/Game"],
+		["/roms/...nx", "/roms/...nx_unpacked"],
+		["/roms/..nup", "/roms/..nup_unpacked"],
+		["/roms/...nx.zip", "/roms/...nx.zip_unpacked"],
+		["/roms/.nx", "/roms/.nx_unpacked"],
+		["/roms/.nup.zip", "/roms/.nup.zip_unpacked"],
+		["/roms/....nx", "/roms/....nx_unpacked"],
+		["/roms/. .nx", "/roms/. .nx_unpacked"],
+		["C:\\roms\\Game.nx", "C:\\roms\\Game"],
+	])("derives %s", (input, expected) => {
+		expect(unpackDir(input)).toBe(expected);
 	});
 });

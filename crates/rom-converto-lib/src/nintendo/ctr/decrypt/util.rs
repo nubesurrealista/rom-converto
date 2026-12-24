@@ -4,8 +4,8 @@ use std::io::{Read, Seek, SeekFrom};
 use crate::util::aes::aes128_cbc_decrypt_nopad;
 
 use crate::nintendo::ctr::constants::{
-    CTR_COMMON_KEYS_HEX, TICKET_COMMON_KEY_IDX_OFFSET, TICKET_SIG_BODY_OFFSET,
-    TICKET_TITLE_ID_OFFSET, TICKET_TITLE_KEY_OFFSET,
+    TICKET_COMMON_KEY_IDX_OFFSET, TICKET_SIG_BODY_OFFSET, TICKET_TITLE_ID_OFFSET,
+    TICKET_TITLE_KEY_OFFSET, common_key,
 };
 use crate::nintendo::ctr::error::{NintendoCTRError, NintendoCTRResult};
 use crate::nintendo::ctr::models::ticket::Ticket;
@@ -28,12 +28,11 @@ pub fn decrypt_title_key(
     title_id_be: &[u8; 8],
     mut key: [u8; 16],
 ) -> NintendoCTRResult<[u8; 16]> {
-    let common_key = CTR_COMMON_KEYS_HEX
-        .get(common_key_index)
-        .ok_or(NintendoCTRError::TicketCommonKeyIndex(common_key_index))?;
+    let common_key = common_key(common_key_index)
+        .ok_or(NintendoCTRError::TicketCommonKeyIndex(common_key_index))??;
     let mut iv = [0u8; 16];
     iv[..8].copy_from_slice(title_id_be);
-    cbc_decrypt(common_key, &iv, &mut key).map_err(|e| std::io::Error::other(e.to_string()))?;
+    cbc_decrypt(&common_key, &iv, &mut key).map_err(|e| std::io::Error::other(e.to_string()))?;
     Ok(key)
 }
 
@@ -126,6 +125,7 @@ mod tests {
         assert!(iv[2..].iter().all(|&b| b == 0));
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[test]
     fn title_key_round_trip_through_ticket() {
         use crate::nintendo::ctr::constants::{
@@ -143,9 +143,11 @@ mod tests {
         iv[..8].copy_from_slice(&title_id_bytes);
         let mut enc_title_key = plaintext_title_key;
         type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
-        let mut enc =
-            Aes128CbcEnc::new_from_slices(&CTR_COMMON_KEYS_HEX[common_key_idx as usize], &iv)
-                .unwrap();
+        let mut enc = Aes128CbcEnc::new_from_slices(
+            &CTR_COMMON_KEYS_HEX.unwrap()[common_key_idx as usize],
+            &iv,
+        )
+        .unwrap();
         for block in enc_title_key.chunks_mut(16) {
             let array_block = <&mut aes::cipher::array::Array<_, _>>::try_from(block)
                 .expect("chunk is exactly one AES block");

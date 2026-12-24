@@ -8,6 +8,7 @@ use crate::nintendo::ctr::models::cia::{
 };
 use crate::nintendo::ctr::models::ticket::Ticket;
 use crate::nintendo::ctr::models::title_metadata::TitleMetadata;
+use crate::nintendo::ctr::seed::SeedSource;
 use crate::nintendo::ctr::util::align_64;
 use crate::util::{CancelToken, Cancelled, ProgressReporter};
 use binrw::{BinRead, BinWrite, Endian};
@@ -24,6 +25,7 @@ const CONTENT_COPY_BUF: usize = 4 * 1024 * 1024;
 pub async fn decrypt_from_encrypted_cia(
     input: &Path,
     out_writer: &mut BufWriter<File>,
+    seeds: &SeedSource,
     progress: &dyn ProgressReporter,
     cancel: &CancelToken,
 ) -> anyhow::Result<()> {
@@ -75,7 +77,7 @@ pub async fn decrypt_from_encrypted_cia(
 
     let out_file = out_writer.get_mut();
     out_file.seek(SeekFrom::Start(preamble_len)).await?;
-    let content_hashes = parse_and_decrypt_cia(input, out_file, progress, cancel).await?;
+    let content_hashes = parse_and_decrypt_cia(input, out_file, seeds, progress, cancel).await?;
     progress.finish();
 
     // Older CIAs produced by this tool never set the header's content_index
@@ -727,6 +729,7 @@ mod tests {
     /// A CIA whose header declares a Meta section must keep that section in
     /// the decrypted output, both in the header's meta_size field and as
     /// trailing bytes after the content.
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn decrypt_from_encrypted_cia_preserves_meta_section() {
         use crate::nintendo::ctr::test_fixtures::{make_meta, synth_cia_with_meta};
@@ -737,9 +740,15 @@ mod tests {
 
         let f = File::create(&out_path).await.unwrap();
         let mut out = BufWriter::new(f);
-        decrypt_from_encrypted_cia(&in_path, &mut out, &NoProgress, &CancelToken::new())
-            .await
-            .unwrap();
+        decrypt_from_encrypted_cia(
+            &in_path,
+            &mut out,
+            &SeedSource::default(),
+            &NoProgress,
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap();
         out.flush().await.unwrap();
         drop(out);
 
@@ -787,6 +796,7 @@ mod tests {
 
     /// A CIA whose header declares meta_size = 0 must not gain a meta block
     /// in the decrypted output.
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn decrypt_from_encrypted_cia_skips_meta_when_absent() {
         use crate::nintendo::ctr::models::cia::MetaData;
@@ -813,9 +823,15 @@ mod tests {
         let out_path = in_path.with_extension("dec.cia");
         let f = File::create(&out_path).await.unwrap();
         let mut out = BufWriter::new(f);
-        decrypt_from_encrypted_cia(&in_path, &mut out, &NoProgress, &CancelToken::new())
-            .await
-            .unwrap();
+        decrypt_from_encrypted_cia(
+            &in_path,
+            &mut out,
+            &SeedSource::default(),
+            &NoProgress,
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap();
         out.flush().await.unwrap();
         drop(out);
 
@@ -838,6 +854,7 @@ mod tests {
     /// On case-insensitive macOS/Windows the two spellings alias the same file,
     /// which is why it never reproduced on the dev machine; this test only
     /// fails on the buggy code on a case-sensitive FS (the CI runners).
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn decrypt_from_encrypted_cia_round_trips_letter_bearing_content_id() {
         use crate::nintendo::ctr::test_fixtures::synth_encrypted_cia_multi_content;
@@ -848,9 +865,15 @@ mod tests {
 
         let f = File::create(&out_path).await.unwrap();
         let mut out = BufWriter::new(f);
-        decrypt_from_encrypted_cia(&in_path, &mut out, &NoProgress, &CancelToken::new())
-            .await
-            .expect("decrypt must succeed for a content_id containing hex letters");
+        decrypt_from_encrypted_cia(
+            &in_path,
+            &mut out,
+            &SeedSource::default(),
+            &NoProgress,
+            &CancelToken::new(),
+        )
+        .await
+        .expect("decrypt must succeed for a content_id containing hex letters");
         out.flush().await.unwrap();
         drop(out);
 
@@ -893,10 +916,15 @@ mod tests {
             .await
             .unwrap();
         let mut out = BufWriter::new(file);
-        let error =
-            decrypt_from_encrypted_cia(&in_path, &mut out, &NoProgress, &CancelToken::new())
-                .await
-                .unwrap_err();
+        let error = decrypt_from_encrypted_cia(
+            &in_path,
+            &mut out,
+            &SeedSource::default(),
+            &NoProgress,
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -907,6 +935,7 @@ mod tests {
     // Older CIAs produced by this tool never set the header's content_index
     // bitmap; one with an all-zero bitmap must still decrypt every declared
     // record instead of producing empty output.
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn decrypt_from_encrypted_cia_legacy_all_zero_index_decrypts_all() {
         use crate::nintendo::ctr::test_fixtures::synth_encrypted_cia_multi_content;
@@ -925,9 +954,15 @@ mod tests {
         let out_path = in_path.with_extension("dec.cia");
         let f = File::create(&out_path).await.unwrap();
         let mut out = BufWriter::new(f);
-        decrypt_from_encrypted_cia(&in_path, &mut out, &NoProgress, &CancelToken::new())
-            .await
-            .expect("an all-zero content_index must fall back to decrypting every record");
+        decrypt_from_encrypted_cia(
+            &in_path,
+            &mut out,
+            &SeedSource::default(),
+            &NoProgress,
+            &CancelToken::new(),
+        )
+        .await
+        .expect("an all-zero content_index must fall back to decrypting every record");
         out.flush().await.unwrap();
         drop(out);
 
@@ -1099,6 +1134,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn decrypt_partial_cia_round_trips() {
         use crate::nintendo::ctr::test_fixtures::{SYNTH_CIA_TITLE_ID, make_ncch_header_bytes};
@@ -1180,9 +1216,15 @@ mod tests {
         let dec_path = cdn.join("partial.dec.cia");
         let f = File::create(&dec_path).await.unwrap();
         let mut out = BufWriter::new(f);
-        decrypt_from_encrypted_cia(&out_path, &mut out, &NoProgress, &CancelToken::new())
-            .await
-            .expect("decrypt must succeed for a CIA with a skipped optional content");
+        decrypt_from_encrypted_cia(
+            &out_path,
+            &mut out,
+            &SeedSource::default(),
+            &NoProgress,
+            &CancelToken::new(),
+        )
+        .await
+        .expect("decrypt must succeed for a CIA with a skipped optional content");
         out.flush().await.unwrap();
         drop(out);
 

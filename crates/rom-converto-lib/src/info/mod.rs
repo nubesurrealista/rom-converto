@@ -6,8 +6,14 @@
 //! top-level [`read_info`] dispatcher that the GUI uses to read any
 //! supported file without knowing its format in advance.
 
+use crate::nintendo::nx::{
+    KeySet, NxError, NxResult, is_firmware_dir, is_firmware_zip, keys_dirs, load_keyset,
+    read_firmware_info, switch_keys,
+};
 use crate::sony::ps4::CntPlatform;
+use crate::util::fs::has_ext;
 use crate::util::iso9660::DiscKind;
+use crate::util::{CancelToken, Cancelled};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -23,7 +29,10 @@ pub use crate::microsoft::xenon::ZarInfo;
 pub use crate::nintendo::ctr::info::CtrInfo;
 pub use crate::nintendo::dol::info::DolInfo;
 pub use crate::nintendo::ntr::info::NtrInfo;
+pub use crate::nintendo::nup::info::NupInfo;
+pub use crate::nintendo::nx::firmware::NxFirmwareInfo;
 pub use crate::nintendo::nx::info::NxInfo;
+pub use crate::nintendo::nxar::info::NxarInfo;
 pub use crate::nintendo::rvl::info::RvlInfo;
 pub use crate::nintendo::wup::info::WupInfo;
 pub use crate::sony::ps3::Ps3Info;
@@ -49,6 +58,9 @@ pub enum InfoResult {
     Rvl(RvlInfo),
     Wup(WupInfo),
     Nx(NxInfo),
+    NxFirmware(NxFirmwareInfo),
+    Nup(NupInfo),
+    Nxar(NxarInfo),
     Xbox(XisoInfo),
     Xenon(ZarInfo),
     Ps3(Ps3Info),
@@ -168,10 +180,11 @@ pub enum LanguageCode {
 /// Every extension [`detect_console`] accepts. Must stay in sync with it.
 pub const SUPPORTED_INFO_EXTENSIONS: &[&str] = &[
     "chd", "cso", "zso", "dax", "cia", "3ds", "cci", "cxi", "ncch", "zcia", "zcci", "zcxi", "bcia",
-    "bcci", "bcxi", "z3dsx", "3dsx", "nsp", "nsz", "xci", "xcz", "dnsp", "dxci", "wud", "wux",
-    "wua", "gcm", "wbfs", "gcz", "wia", "xiso", "zar", "cue", "iso", "rvz", "nds", "dsi", "pbp",
-    "vpk", "pkg", "nes", "sfc", "smc", "z64", "n64", "v64", "gb", "gbc", "gba", "md", "gen", "smd",
-    "32x", "sms", "gg", "vb", "ws", "wsc", "ngp", "ngc", "lnx", "a78", "fds", "gdi", "avi",
+    "bcci", "bcxi", "z3dsx", "3dsx", "nsp", "nsz", "xci", "xcz", "dnsp", "dxci", "nup", "nx",
+    "wud", "wux", "wua", "gcm", "wbfs", "gcz", "wia", "xiso", "zar", "cue", "iso", "rvz", "nds",
+    "dsi", "pbp", "vpk", "pkg", "nes", "sfc", "smc", "z64", "n64", "v64", "gb", "gbc", "gba", "md",
+    "gen", "smd", "32x", "sms", "gg", "vb", "ws", "wsc", "ngp", "ngc", "lnx", "a78", "fds", "gdi",
+    "avi",
 ];
 
 /// Options for [`read_info`]: an optional keys file and parent image
@@ -180,31 +193,160 @@ pub const SUPPORTED_INFO_EXTENSIONS: &[&str] = &[
 pub struct InfoOptions {
     pub keys_path: Option<PathBuf>,
     pub parent_path: Option<PathBuf>,
+    /// Disc key file (`--key`) for a PS3 or Wii U disc.
+    pub key: Option<PathBuf>,
+    /// The path the user passed, when [`read_info`] reads a staged copy of
+    /// it. Disc keys are looked up beside it. [`read_input_info`] fills it
+    /// with its input when unset.
+    pub basis: Option<PathBuf>,
+    /// 3DS seed database (`--seeddb`) read instead of searching for
+    /// `seeddb.bin`.
+    pub seeddb: Option<PathBuf>,
+}
+
+/// Reads the info of `input` the way `rom-converto info` does: a Switch
+/// firmware `.zip` is read in place, any other archive is staged to its
+/// first supported member, and the result goes through [`read_info`].
+///
+/// # Errors
+/// Fails with [`Cancelled`] once `cancel` fires, on archive staging
+/// errors, or like [`read_info`].
+pub fn read_input_info(
+    input: &Path,
+    opts: &InfoOptions,
+    cancel: &CancelToken,
+) -> Result<InfoResult> {
+    let basis = opts.basis.as_deref().unwrap_or(input);
+    crate::keys::console::prepare_any(opts.keys_path.as_deref(), Some(basis))?;
+    // A zip holding a game plus a stray NCA is not firmware (or cannot be
+    // told apart without keys), so it stages as before; the firmware error
+    // stands only when staging finds nothing either.
+    let firmware_err = if is_firmware_zip(input) {
+        match firmware_info(input, opts.keys_path.as_deref(), basis, cancel) {
+            Ok(info) => return Ok(InfoResult::NxFirmware(info)),
+            Err(err) => Some(err),
+        }
+    } else {
+        None
+    };
+    // `resolved` owns the staging directory: it must outlive the read.
+    let resolved = crate::util::resolve_input(input, SUPPORTED_INFO_EXTENSIONS, cancel);
+    // Extracting an archive member can take long; do not read what the
+    // caller already cancelled.
+    if cancel.is_cancelled() {
+        return Err(Cancelled.into());
+    }
+    let resolved = match (resolved, firmware_err) {
+        (Ok(resolved), _) => resolved,
+        (Err(_), Some(err)) => return Err(err.into()),
+        (Err(err), None) => return Err(err),
+    };
+    let opts = InfoOptions {
+        basis: opts.basis.clone().or_else(|| Some(input.to_path_buf())),
+        ..opts.clone()
+    };
+    read_info_cancellable(resolved.path(), &opts, cancel)
+}
+
+/// Reads Switch firmware info with the keyset [`switch_keys`] keeps of
+/// `keys_path`, else the `prod.keys` found for `basis`. A keys file that
+/// fails to load only fails the read once an NCA needs a key, so a
+/// decrypted firmware `.dnsp` reads without one.
+fn firmware_info(
+    path: &Path,
+    keys_path: Option<&Path>,
+    basis: &Path,
+    cancel: &CancelToken,
+) -> NxResult<NxFirmwareInfo> {
+    let (keys, keys_err) = match load_keyset(switch_keys(keys_path), &keys_dirs(Some(basis))) {
+        Ok(keys) => (keys, None),
+        Err(err) => (KeySet::default(), Some(err)),
+    };
+    match (read_firmware_info(path, &keys, cancel), keys_err) {
+        (Err(NxError::MissingKey { .. }), Some(err)) => Err(err),
+        (result, _) => result,
+    }
 }
 
 /// Extension picks the console; magic bytes break ties for the
 /// disc-image extensions (`.iso`, `.rvz`) shared by GameCube and Wii.
+/// A folder with NCAs at its top level is read as Switch firmware, and
+/// so is a `.dnsp` holding one.
+///
+/// The console keys of `opts.keys_path` are read first; without it, a build
+/// without embedded keys searches for key files beside the basis.
+///
+/// # Errors
+/// Fails when `opts.keys_path` is missing or holds no key rom-converto uses
+/// (see [`crate::keys::console::prepare_any`]), or when the file cannot be read.
 pub fn read_info(path: &Path, opts: &InfoOptions) -> Result<InfoResult> {
+    let basis = opts.basis.as_deref().unwrap_or(path);
+    crate::keys::console::prepare_any(opts.keys_path.as_deref(), Some(basis))?;
+    // These callers hold no token, so their firmware reads run to the end.
+    read_info_cancellable(path, opts, &CancelToken::new())
+}
+
+/// [`read_info`] whose firmware reads stop once `cancel` fires.
+fn read_info_cancellable(
+    path: &Path,
+    opts: &InfoOptions,
+    cancel: &CancelToken,
+) -> Result<InfoResult> {
+    let basis = opts.basis.as_deref().unwrap_or(path);
+    if is_firmware_dir(path) {
+        return Ok(InfoResult::NxFirmware(firmware_info(
+            path,
+            opts.keys_path.as_deref(),
+            basis,
+            cancel,
+        )?));
+    }
     let kind = detect_console(path)?;
     match kind {
         DetectedConsole::Chd => Ok(InfoResult::Chd(crate::disc::chd::info::read_info(path)?)),
         DetectedConsole::Cso => Ok(InfoResult::Cso(crate::cso::info::read_info(path)?)),
-        DetectedConsole::Ctr => Ok(InfoResult::Ctr(crate::nintendo::ctr::info::read_info(
-            path,
-        )?)),
+        DetectedConsole::Ctr => {
+            let seeds = crate::nintendo::ctr::seed::SeedSource::new(basis, opts.seeddb.clone())?;
+            Ok(InfoResult::Ctr(crate::nintendo::ctr::info::read_info(
+                path, &seeds,
+            )?))
+        }
         DetectedConsole::Dol => Ok(InfoResult::Dol(crate::nintendo::dol::info::read_info(
             path,
         )?)),
         DetectedConsole::Rvl => Ok(InfoResult::Rvl(crate::nintendo::rvl::info::read_info(
             path,
         )?)),
-        DetectedConsole::Wup => Ok(InfoResult::Wup(crate::nintendo::wup::info::read_info(
-            path,
-            opts.keys_path.as_deref(),
-        )?)),
+        DetectedConsole::Wup => {
+            let key = crate::nintendo::wup::disc::DiscKeySource::new(basis, path, opts.key.clone());
+            Ok(InfoResult::Wup(crate::nintendo::wup::info::read_info(
+                path, &key,
+            )?))
+        }
+        // A game `.dnsp` fails the firmware read in many ways (no firmware
+        // titles, an NCA the read needs a key for, a short entry); each
+        // falls back to the game info it always got.
+        DetectedConsole::Nx if has_ext(path, "dnsp") => {
+            match firmware_info(path, opts.keys_path.as_deref(), basis, cancel) {
+                Ok(info) => Ok(InfoResult::NxFirmware(info)),
+                Err(_) if cancel.is_cancelled() => Err(Cancelled.into()),
+                Err(_) => Ok(InfoResult::Nx(crate::nintendo::nx::info::read_info(
+                    path,
+                    opts.keys_path.as_deref(),
+                    &keys_dirs(Some(basis)),
+                )?)),
+            }
+        }
         DetectedConsole::Nx => Ok(InfoResult::Nx(crate::nintendo::nx::info::read_info(
             path,
             opts.keys_path.as_deref(),
+            &keys_dirs(Some(basis)),
+        )?)),
+        DetectedConsole::Nup => Ok(InfoResult::Nup(crate::nintendo::nup::info::read_info(
+            path,
+        )?)),
+        DetectedConsole::Nxar => Ok(InfoResult::Nxar(crate::nintendo::nxar::info::read_info(
+            path,
         )?)),
         DetectedConsole::Xbox => Ok(InfoResult::Xbox(crate::microsoft::xbox::read_info(path)?)),
         // sniff_xdvdfs also reports Xenon for a 360 XDVDFS *disc image*
@@ -214,9 +356,12 @@ pub fn read_info(path: &Path, opts: &InfoOptions) -> Result<InfoResult> {
             Ok(InfoResult::Xbox(crate::microsoft::xbox::read_info(path)?))
         }
         DetectedConsole::Xenon => Ok(InfoResult::Xenon(crate::microsoft::xenon::read_info(path)?)),
-        DetectedConsole::Ps3 => Ok(InfoResult::Ps3(
-            crate::sony::ps3::read_ps3_info(path).context("ps3 info")?,
-        )),
+        DetectedConsole::Ps3 => {
+            let key = crate::sony::ps3::Ps3KeySource::new(basis, path, opts.key.clone());
+            Ok(InfoResult::Ps3(
+                crate::sony::ps3::read_ps3_info(path, &key).context("ps3 info")?,
+            ))
+        }
         DetectedConsole::Psx => Ok(InfoResult::Psx(crate::sony::read_psx_info(path)?)),
         DetectedConsole::Psp => Ok(InfoResult::Psp(crate::sony::read_psp_info(path)?)),
         DetectedConsole::LaserDisc => Ok(InfoResult::LaserDisc(
@@ -252,6 +397,8 @@ pub enum DetectedConsole {
     Rvl,
     Wup,
     Nx,
+    Nup,
+    Nxar,
     Xbox,
     Xenon,
     Ps3,
@@ -279,7 +426,7 @@ pub fn console_label(kind: DetectedConsole) -> Option<&'static str> {
         DetectedConsole::Dol => Some("GameCube"),
         DetectedConsole::Rvl => Some("Wii"),
         DetectedConsole::Wup => Some("WiiU"),
-        DetectedConsole::Nx => Some("Switch"),
+        DetectedConsole::Nx | DetectedConsole::Nup | DetectedConsole::Nxar => Some("Switch"),
         DetectedConsole::Xbox => Some("Xbox"),
         DetectedConsole::Xenon => Some("Xbox 360"),
         DetectedConsole::Ps3 => Some("PS3"),
@@ -318,6 +465,8 @@ pub fn detect_console(path: &Path) -> Result<DetectedConsole> {
         Some("nsp") | Some("nsz") | Some("xci") | Some("xcz") | Some("dnsp") | Some("dxci") => {
             return Ok(DetectedConsole::Nx);
         }
+        Some("nup") => return Ok(DetectedConsole::Nup),
+        Some("nx") => return Ok(DetectedConsole::Nxar),
         Some("wud") | Some("wux") | Some("wua") => return Ok(DetectedConsole::Wup),
         Some("gcm") => return Ok(DetectedConsole::Dol),
         Some("wbfs") => return Ok(DetectedConsole::Rvl),
@@ -474,14 +623,10 @@ fn sniff_disc_magic(path: &Path) -> Result<DetectedConsole> {
         return Ok(console);
     }
 
-    // PS3 discs are ISO9660; the reliable marker is /PS3_DISC.SFB in root.
-    if let Ok(true) = crate::sony::ps3::fs::is_ps3_disc(&mut f) {
-        return Ok(DetectedConsole::Ps3);
-    }
-
     match crate::util::iso9660::detect_disc_kind_file(&f)? {
         DiscKind::Ps1 | DiscKind::Ps2Cd | DiscKind::Ps2Dvd => return Ok(DetectedConsole::Psx),
         DiscKind::Psp => return Ok(DetectedConsole::Psp),
+        DiscKind::Ps3 => return Ok(DetectedConsole::Ps3),
         DiscKind::UnknownIso => {}
     }
 
@@ -658,6 +803,14 @@ mod tests {
             let r = detect_console(Path::new(&p)).unwrap();
             assert_eq!(r, DetectedConsole::Nx, "ext {} should route to Nx", ext);
         }
+        assert_eq!(
+            detect_console(Path::new("/tmp/x.nup")).unwrap(),
+            DetectedConsole::Nup
+        );
+        assert_eq!(
+            detect_console(Path::new("/tmp/x.NX")).unwrap(),
+            DetectedConsole::Nxar
+        );
     }
 
     #[test]
@@ -843,6 +996,23 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_only_keys_file_reads_other_consoles() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let gdi = crate::sega::katana::tests::gdi_fixture(dir.path());
+        let prod = dir.path().join("prod.keys");
+        std::fs::write(&prod, "header_key = 0000\n").expect("write prod.keys");
+        let opts = InfoOptions {
+            keys_path: Some(prod),
+            ..Default::default()
+        };
+
+        let info = read_info(&gdi, &opts).expect("read gdi info");
+        assert!(matches!(info, InfoResult::Retro(_)), "{info:?}");
+        let info = read_input_info(&gdi, &opts, &CancelToken::new()).expect("read gdi info");
+        assert!(matches!(info, InfoResult::Retro(_)), "{info:?}");
+    }
+
+    #[test]
     fn detect_playstation_isos_by_iso9660_probe() {
         use crate::util::iso9660::test_fixtures::{IsoSpec, make_iso};
 
@@ -937,6 +1107,7 @@ mod tests {
         assert!(detect_console(&unknown).is_err());
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[test]
     fn detect_gcz_and_wia_sniff_legacy_disc() {
         use crate::nintendo::disc::gcz::test_fixtures::make_gcz;
@@ -1261,6 +1432,374 @@ mod tests {
                 assert_eq!(p.encrypted, Some(true));
             }
             _ => panic!("expected Ps3 variant"),
+        }
+    }
+
+    mod firmware {
+        use super::super::*;
+        use crate::nintendo::nx::models::cnmt::CNMT_TYPE_APPLICATION;
+        use crate::nintendo::nx::models::nca::{CONTENT_TYPE_DATA, CONTENT_TYPE_PROGRAM};
+        use crate::nintendo::nx::test_fixtures::{
+            TEST_HEADER_KEY, TEST_KAK_APPLICATION_00, build_meta_nca, build_nca, build_test_nsp,
+            noise, pfs0_section, romfs_image, romfs_section, synthetic_keyset,
+        };
+        use crate::runner::models::RunData;
+        use crate::util::NoProgress;
+        use std::io::Write;
+
+        const GAME_TITLE: u64 = 0x0100_5151_0000_0000;
+
+        type Files = Vec<(String, Vec<u8>)>;
+
+        fn hex_name(byte: u8, suffix: &str) -> String {
+            format!("{}{suffix}", format!("{byte:02x}").repeat(16))
+        }
+
+        /// The SystemUpdate meta, the SystemVersion meta and its data NCA
+        /// whose RomFS `file` says 23.0.1.
+        fn firmware_files() -> Files {
+            let mut sysver = vec![0u8; 0x100];
+            sysver[..3].copy_from_slice(&[23, 0, 1]);
+            sysver[0x68..0x6E].copy_from_slice(b"23.0.1");
+            let data = build_nca(
+                CONTENT_TYPE_DATA,
+                0x0100_0000_0000_0809,
+                [0; 16],
+                &[romfs_section(&romfs_image(&[("file", sysver)]).0)],
+            );
+            vec![
+                (
+                    hex_name(0x22, ".cnmt.nca"),
+                    build_meta_nca(0x0100_0000_0000_0816, 0, 0x03, &[[0x44; 16]]),
+                ),
+                (
+                    hex_name(0x44, ".cnmt.nca"),
+                    build_meta_nca(0x0100_0000_0000_0809, 0, 0x02, &[[0x99; 16]]),
+                ),
+                (hex_name(0x99, ".nca"), data),
+            ]
+        }
+
+        fn game_files() -> Files {
+            let program = build_nca(
+                CONTENT_TYPE_PROGRAM,
+                GAME_TITLE,
+                [0; 16],
+                &[pfs0_section(&[("main".into(), noise(0x1000, 3))])],
+            );
+            vec![
+                (
+                    hex_name(0x66, ".cnmt.nca"),
+                    build_meta_nca(GAME_TITLE, 0, CNMT_TYPE_APPLICATION, &[[0x77; 16]]),
+                ),
+                (hex_name(0x77, ".nca"), program),
+            ]
+        }
+
+        fn write_folder(root: &Path, files: &[(String, Vec<u8>)]) {
+            std::fs::create_dir_all(root).unwrap();
+            for (name, data) in files {
+                std::fs::write(root.join(name), data).unwrap();
+            }
+        }
+
+        fn write_zip(path: &Path, entries: &[(String, Vec<u8>)]) {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (name, data) in entries {
+                zip.start_file(name.as_str(), opts).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+
+        fn keys_opts(dir: &Path) -> InfoOptions {
+            let path = dir.join("prod.keys");
+            std::fs::write(
+                &path,
+                format!(
+                    "header_key = {}\nkey_area_key_application_00 = {}\n",
+                    hex::encode(TEST_HEADER_KEY),
+                    hex::encode(TEST_KAK_APPLICATION_00)
+                ),
+            )
+            .unwrap();
+            InfoOptions {
+                keys_path: Some(path),
+                ..Default::default()
+            }
+        }
+
+        /// A Switch keyset holding none of the keys an NCA needs, so no
+        /// default `prod.keys` on the machine is picked up either.
+        fn no_keys_opts(dir: &Path) -> InfoOptions {
+            let path = dir.join("empty.keys");
+            std::fs::write(&path, format!("master_key_source = {}\n", "00".repeat(16))).unwrap();
+            InfoOptions {
+                keys_path: Some(path),
+                ..Default::default()
+            }
+        }
+
+        /// An explicit keys path that does not exist.
+        fn missing_keys_opts(dir: &Path) -> InfoOptions {
+            InfoOptions {
+                keys_path: Some(dir.join("missing.keys")),
+                ..Default::default()
+            }
+        }
+
+        fn assert_names_missing(err: &anyhow::Error, dir: &Path) {
+            assert!(
+                matches!(
+                    err.downcast_ref::<crate::keys::KeysError>(),
+                    Some(crate::keys::KeysError::Missing(path)) if *path == dir.join("missing.keys")
+                ),
+                "{err:?}"
+            );
+        }
+
+        fn assert_firmware(result: InfoResult, decrypted: bool) {
+            match result {
+                InfoResult::NxFirmware(info) => {
+                    assert_eq!(info.version, "23.0.1");
+                    assert_eq!(info.nca_count, 3);
+                    assert_eq!(info.title_count, 2);
+                    assert_eq!(info.decrypted, decrypted);
+                }
+                other => panic!("expected NxFirmware, got {other:?}"),
+            }
+        }
+
+        fn assert_game(result: InfoResult) {
+            match result {
+                InfoResult::Nx(nx) => assert_eq!(nx.nca_names.len(), 2),
+                other => panic!("expected Nx, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn firmware_folder_reads_as_firmware() {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("Firmware 23.0.1");
+            write_folder(&folder, &firmware_files());
+
+            let result = read_info(&folder, &keys_opts(dir.path())).unwrap();
+            assert_firmware(result, false);
+        }
+
+        #[test]
+        fn encrypted_firmware_folder_without_keys_names_the_keys_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("fw");
+            write_folder(&folder, &firmware_files());
+
+            let opts = missing_keys_opts(dir.path());
+            let err = read_info(&folder, &opts).unwrap_err();
+            assert_names_missing(&err, dir.path());
+            let keys = opts.keys_path.as_deref();
+            assert!(matches!(
+                firmware_info(&folder, keys, &folder, &CancelToken::new()),
+                Err(NxError::KeyfileMissing(_))
+            ));
+        }
+
+        #[test]
+        fn wii_u_folder_still_reads_as_wii_u() {
+            let dir = tempfile::tempdir().unwrap();
+            let title = dir.path().join("title");
+            for sub in ["code", "content", "meta"] {
+                std::fs::create_dir_all(title.join(sub)).unwrap();
+            }
+            std::fs::write(title.join("meta").join("meta.xml"), b"<menu/>").unwrap();
+            std::fs::write(
+                title.join("code").join("app.xml"),
+                b"<app><title_id>0005000E10102000</title_id><title_version>32</title_version></app>",
+            )
+            .unwrap();
+            std::fs::write(title.join("code").join("cos.xml"), b"<cos/>").unwrap();
+            // An NCA below the top level does not make a folder firmware.
+            std::fs::write(title.join("content").join("x.nca"), noise(0x100, 1)).unwrap();
+
+            match read_info(&title, &InfoOptions::default()).unwrap() {
+                InfoResult::Wup(wup) => assert_eq!(wup.title_id, 0x0005_000E_1010_2000),
+                other => panic!("expected Wup, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn firmware_zip_reads_as_firmware() {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = dir.path().join("Firmware 23.0.1.zip");
+            let prefixed: Files = firmware_files()
+                .into_iter()
+                .map(|(name, data)| (format!("Firmware 23.0.1/{name}"), data))
+                .collect();
+            write_zip(&archive, &prefixed);
+
+            let result =
+                read_input_info(&archive, &keys_opts(dir.path()), &CancelToken::new()).unwrap();
+            assert_firmware(result, false);
+        }
+
+        #[test]
+        fn console_keys_file_falls_back_to_the_prod_keys_beside_the_input() {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = dir.path().join("fw.zip");
+            write_zip(&archive, &firmware_files());
+            keys_opts(dir.path());
+            let console = dir.path().join("aes_keys.txt");
+            std::fs::write(&console, ":AES\nslot0x2CKeyX = 00\n").unwrap();
+
+            let info =
+                firmware_info(&archive, Some(&console), &archive, &CancelToken::new()).unwrap();
+            assert_eq!(info.nca_count, 3);
+        }
+
+        #[test]
+        fn zip_with_nsp_and_stray_nca_reads_the_nsp() {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = dir.path().join("game.zip");
+            let stray = game_files().swap_remove(1);
+            write_zip(
+                &archive,
+                &[
+                    ("game.nsp".to_string(), build_test_nsp(&game_files())),
+                    stray,
+                ],
+            );
+
+            for opts in [keys_opts(dir.path()), no_keys_opts(dir.path())] {
+                let result = read_input_info(&archive, &opts, &CancelToken::new()).unwrap();
+                assert_game(result);
+            }
+        }
+
+        #[tokio::test]
+        async fn decrypted_firmware_dnsp_reads_without_keys() {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("fw");
+            write_folder(&folder, &firmware_files());
+            let dnsp = dir.path().join("fw.dnsp");
+            crate::nintendo::nx::decrypt_firmware_async(
+                folder,
+                dnsp.clone(),
+                synthetic_keyset(),
+                true,
+                &NoProgress,
+                CancelToken::new(),
+            )
+            .await
+            .unwrap();
+
+            let result = read_info(&dnsp, &no_keys_opts(dir.path())).unwrap();
+            assert_firmware(result, true);
+        }
+
+        #[test]
+        fn game_nsp_and_dnsp_still_read_as_games() {
+            let dir = tempfile::tempdir().unwrap();
+            let nsp = dir.path().join("game.nsp");
+            std::fs::write(&nsp, build_test_nsp(&game_files())).unwrap();
+            let dnsp = dir.path().join("game.dnsp");
+            crate::nintendo::nx::decrypt_container(
+                &nsp,
+                &dnsp,
+                &synthetic_keyset(),
+                &NoProgress,
+                None,
+            )
+            .unwrap();
+
+            assert_game(read_info(&nsp, &keys_opts(dir.path())).unwrap());
+            assert_game(read_info(&dnsp, &keys_opts(dir.path())).unwrap());
+            assert_game(read_info(&dnsp, &no_keys_opts(dir.path())).unwrap());
+        }
+
+        #[test]
+        fn game_dnsp_failing_the_firmware_read_keeps_its_game_info() {
+            let dir = tempfile::tempdir().unwrap();
+            // Encrypted NCAs read without keys, and a short NCA entry.
+            let encrypted = dir.path().join("encrypted.dnsp");
+            std::fs::write(&encrypted, build_test_nsp(&game_files())).unwrap();
+            let mut files = game_files();
+            files[1].1.truncate(0x400);
+            let short = dir.path().join("short.dnsp");
+            std::fs::write(&short, build_test_nsp(&files)).unwrap();
+
+            for (path, opts) in [
+                (&encrypted, no_keys_opts(dir.path())),
+                (&short, keys_opts(dir.path())),
+            ] {
+                let keys = opts.keys_path.as_deref();
+                assert!(
+                    !matches!(
+                        firmware_info(path, keys, path, &CancelToken::new()),
+                        Ok(_) | Err(NxError::NotFirmware(_))
+                    ),
+                    "{}",
+                    path.display()
+                );
+                let before =
+                    InfoResult::Nx(crate::nintendo::nx::info::read_info(path, keys, &[]).unwrap());
+                assert_eq!(
+                    serde_json::to_value(read_info(path, &opts).unwrap()).unwrap(),
+                    serde_json::to_value(before).unwrap(),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+
+        #[test]
+        fn encrypted_firmware_zip_without_keys_names_the_keys_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = dir.path().join("fw.zip");
+            write_zip(&archive, &firmware_files());
+
+            let err = read_input_info(
+                &archive,
+                &missing_keys_opts(dir.path()),
+                &CancelToken::new(),
+            )
+            .unwrap_err();
+            assert_names_missing(&err, dir.path());
+        }
+
+        #[test]
+        fn cancelled_firmware_folder_read_stops() {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("fw");
+            write_folder(&folder, &firmware_files());
+            let cancel = CancelToken::new();
+            cancel.cancel();
+
+            let err = read_info_cancellable(&folder, &keys_opts(dir.path()), &cancel).unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<NxError>(), Some(NxError::Cancelled(_))),
+                "{err:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn runner_info_op_reads_a_firmware_zip() {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = dir.path().join("fw.zip");
+            write_zip(&archive, &firmware_files());
+            let keys = keys_opts(dir.path()).keys_path.unwrap();
+            let req = serde_json::json!({
+                "operation": "info",
+                "input": archive,
+                "options": { "keys": keys }
+            });
+
+            let res = crate::runner::run_json(&req.to_string(), CancelToken::new()).await;
+            assert!(res.ok, "{res:?}");
+            match res.data {
+                Some(RunData::Info(result)) => assert_firmware(result, false),
+                other => panic!("expected info data, got {other:?}"),
+            }
         }
     }
 }

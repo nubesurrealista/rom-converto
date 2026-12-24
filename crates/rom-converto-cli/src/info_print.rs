@@ -106,6 +106,9 @@ pub fn print(result: &InfoResult, json: bool) -> Result<()> {
         InfoResult::Rvl(info) => render_rvl(info),
         InfoResult::Wup(info) => render_wup(info),
         InfoResult::Nx(info) => render_nx(info),
+        InfoResult::NxFirmware(info) => render_nx_firmware(info),
+        InfoResult::Nup(info) => render_nup(info),
+        InfoResult::Nxar(info) => render_nxar(info),
         InfoResult::Xbox(info) => render_xbox(info),
         InfoResult::Xenon(info) => render_xenon(info),
         InfoResult::Ps3(info) => render_ps3(info),
@@ -317,6 +320,7 @@ fn disc_rom_table(content: Option<&DiscContent>) -> KeyValueTable {
     match content {
         Some(DiscContent::Psx(psx)) => psx_rom_table(psx),
         Some(DiscContent::Psp(psp)) => psp_rom_table(psp),
+        Some(DiscContent::Ps3(ps3)) => ps3_rom_table(ps3, None),
         None => KeyValueTable::new(),
     }
 }
@@ -348,6 +352,9 @@ fn render_ctr(info: &rom_converto_lib::info::CtrInfo) -> String {
             .map(|k| k.display_name().to_string())
             .unwrap_or_else(|| fmt.to_string()),
     );
+    if let Some(v) = info.title_version {
+        t.push("Title version", format!("{v}"));
+    }
     t.push("Program ID", info.program_id.clone());
     t.push("Product code", info.product_code.clone());
     t.push(
@@ -803,6 +810,113 @@ fn render_wup(info: &rom_converto_lib::info::WupInfo) -> String {
     out
 }
 
+fn render_nx_firmware(info: &rom_converto_lib::info::NxFirmwareInfo) -> String {
+    let mut c = KeyValueTable::new();
+    c.push("Format", "Switch firmware");
+    c.push("NCA files", format!("{}", info.nca_count));
+    c.push("Titles", format!("{}", info.title_count));
+    c.push("Decrypted", yes_no(info.decrypted));
+
+    let mut t = KeyValueTable::new();
+    t.push("Version", info.version.clone());
+
+    let mut out = String::new();
+    section(&mut out, "Container", &c);
+    section(&mut out, "ROM", &t);
+    out
+}
+
+fn render_nup(info: &rom_converto_lib::info::NupInfo) -> String {
+    let mut c = KeyValueTable::new();
+    c.push("Format", "NUP (decrypted Switch package)");
+    c.push("Platform", info.platform.clone());
+    c.push("File size", format!("{} bytes", info.file_size));
+    c.push("Packages", format!("{}", info.packages.len()));
+
+    let mut out = String::new();
+    section(&mut out, "Container", &c);
+    for p in &info.packages {
+        let mut t = KeyValueTable::new();
+        if let Some(name) = &p.name {
+            t.push("Title", name.clone());
+        }
+        if let Some(publisher) = &p.publisher {
+            t.push("Publisher", publisher.clone());
+        }
+        if let Some(id) = &p.program_id {
+            t.push("Title ID", id.clone());
+        }
+        if let Some(id) = &p.addon_id {
+            t.push("Add-on ID", id.clone());
+        }
+        t.push(
+            "Version",
+            version_text(p.version, p.display_version.as_deref()),
+        );
+        t.push("Files", format!("{}", p.file_count));
+        t.push("Logical size", format!("{} bytes", p.logical_size));
+        t.push(
+            "Codecs",
+            format!("{} raw, {} zstd", p.raw_files, p.zstd_files),
+        );
+        out.push('\n');
+        section(&mut out, &format!("Package ({})", p.kind), &t);
+    }
+    out
+}
+
+fn render_nxar(info: &rom_converto_lib::info::NxarInfo) -> String {
+    let mut c = KeyValueTable::new();
+    c.push("Format", "NX archive (decrypted Switch snapshots)");
+    c.push("Platform", info.platform.clone());
+    c.push("File size", format!("{} bytes", info.file_size));
+    c.push("Applications", format!("{}", info.apps.len()));
+    c.push("Snapshots", format!("{}", info.snapshots.len()));
+
+    let mut out = String::new();
+    section(&mut out, "Container", &c);
+    for app in &info.apps {
+        let mut t = KeyValueTable::new();
+        if let Some(title) = &app.title {
+            t.push("Title", title.clone());
+        }
+        if let Some(publisher) = &app.publisher {
+            t.push("Publisher", publisher.clone());
+        }
+        t.push("Title ID", app.id.clone());
+        t.push("Platform", app.platform.clone());
+        out.push('\n');
+        section(&mut out, "Application", &t);
+    }
+    for s in &info.snapshots {
+        let mut t = KeyValueTable::new();
+        t.push("Application", s.app_id.clone());
+        if let Some(id) = &s.program_id {
+            t.push("Title ID", id.clone());
+        }
+        if let Some(id) = &s.addon_id {
+            t.push("Add-on ID", id.clone());
+        }
+        t.push(
+            "Version",
+            version_text(s.version, s.display_version.as_deref()),
+        );
+        t.push("Files", format!("{}", s.file_count));
+        t.push("Logical size", format!("{} bytes", s.logical_size));
+        t.push("Storage", s.storage.clone());
+        out.push('\n');
+        section(&mut out, &format!("Snapshot ({})", s.kind), &t);
+    }
+    out
+}
+
+fn version_text(version: u32, display: Option<&str>) -> String {
+    match display {
+        Some(d) => format!("{d} ({version})"),
+        None => format!("{version}"),
+    }
+}
+
 fn render_nx(info: &rom_converto_lib::info::NxInfo) -> String {
     use rom_converto_lib::nintendo::nx::info::NxContainerKind;
 
@@ -1117,9 +1231,11 @@ fn render_xbox(info: &rom_converto_lib::info::XisoInfo) -> String {
     out
 }
 
-fn render_ps3(info: &rom_converto_lib::info::Ps3Info) -> String {
+fn ps3_rom_table(info: &rom_converto_lib::info::Ps3Info, format: Option<&str>) -> KeyValueTable {
     let mut t = KeyValueTable::new();
-    t.push("Format", "PS3 ISO");
+    if let Some(format) = format {
+        t.push("Format", format);
+    }
     t.push(
         "Content type",
         match (info.content_kind, &info.category) {
@@ -1177,6 +1293,11 @@ fn render_ps3(info: &rom_converto_lib::info::Ps3Info) -> String {
         );
     }
     order_rom(&mut t);
+    t
+}
+
+fn render_ps3(info: &rom_converto_lib::info::Ps3Info) -> String {
+    let t = ps3_rom_table(info, Some("PS3 ISO"));
 
     let mut out = String::new();
     section(&mut out, "ROM", &t);
@@ -2800,6 +2921,17 @@ mod tests {
     }
 
     #[test]
+    fn render_ctr_shows_the_cia_title_version() {
+        let info = rom_converto_lib::info::CtrInfo {
+            title_version: Some(1042),
+            ..Default::default()
+        };
+        assert!(has_field(&render_ctr(&info), "Title version", "1042"));
+        let cart = rom_converto_lib::info::CtrInfo::default();
+        assert!(!render_ctr(&cart).contains("Title version"));
+    }
+
+    #[test]
     fn render_ctr_shows_system_content_type() {
         let info = rom_converto_lib::info::CtrInfo {
             title_id: "0004001000030800".to_string(),
@@ -2941,6 +3073,19 @@ mod tests {
     }
 
     #[test]
+    fn disc_rom_table_shows_ps3_content() {
+        let ps3 = rom_converto_lib::info::Ps3Info {
+            title: Some("Test Game".to_string()),
+            title_id: Some("BLUS30001".to_string()),
+            ..Default::default()
+        };
+        let out = disc_rom_table(Some(&DiscContent::Ps3(ps3))).render();
+        assert!(has_field(&out, "Title", "Test Game"));
+        assert!(has_field(&out, "Title ID", "BLUS30001"));
+        assert!(!out.contains("Format"));
+    }
+
+    #[test]
     fn render_ps3_omits_the_encryption_row_when_undetermined() {
         let info = rom_converto_lib::info::Ps3Info::default();
         let out = render_ps3(&info);
@@ -2955,6 +3100,66 @@ mod tests {
         };
         let out = render_ps3(&info);
         assert!(has_field(&out, "Content type", "XX"));
+    }
+
+    #[test]
+    fn render_nup_shows_platform_and_packages() {
+        let info = rom_converto_lib::info::NupInfo {
+            platform: "Switch 2".to_string(),
+            file_size: 1234,
+            packages: vec![rom_converto_lib::nintendo::nup::info::NupPackageInfo {
+                kind: "base".to_string(),
+                program_id: Some("0400000000001000".to_string()),
+                version: 0,
+                display_version: Some("1.2.0".to_string()),
+                name: Some("Game".to_string()),
+                publisher: Some("Pub".to_string()),
+                file_count: 3,
+                logical_size: 99,
+                raw_files: 1,
+                zstd_files: 2,
+                ..Default::default()
+            }],
+            icon: None,
+        };
+        let out = render_nup(&info);
+        assert!(has_field(&out, "Platform", "Switch 2"));
+        assert!(out.contains("Package (base):"));
+        assert!(has_field(&out, "Title", "Game"));
+        assert!(has_field(&out, "Title ID", "0400000000001000"));
+        assert!(has_field(&out, "Version", "1.2.0 (0)"));
+        assert!(has_field(&out, "Codecs", "1 raw, 2 zstd"));
+    }
+
+    #[test]
+    fn render_nxar_shows_apps_and_snapshots() {
+        use rom_converto_lib::nintendo::nxar::info::{NxarAppInfo, NxarSnapshotInfo};
+
+        let info = rom_converto_lib::info::NxarInfo {
+            platform: "Switch 1".to_string(),
+            file_size: 10,
+            apps: vec![NxarAppInfo {
+                id: "0100000000010000".to_string(),
+                platform: "Switch 1".to_string(),
+                title: Some("Sample".to_string()),
+                publisher: None,
+            }],
+            snapshots: vec![NxarSnapshotInfo {
+                kind: "update".to_string(),
+                app_id: "0100000000010000".to_string(),
+                version: 65536,
+                storage: "tree".to_string(),
+                file_count: 4,
+                ..Default::default()
+            }],
+            icon: None,
+        };
+        let out = render_nxar(&info);
+        assert!(has_field(&out, "Platform", "Switch 1"));
+        assert!(has_field(&out, "Title", "Sample"));
+        assert!(out.contains("Snapshot (update):"));
+        assert!(has_field(&out, "Version", "65536"));
+        assert!(has_field(&out, "Storage", "tree"));
     }
 
     #[test]
@@ -2985,6 +3190,24 @@ mod tests {
         };
         let out = render_nx(&info);
         assert!(has_field(&out, "Encryption", "decrypted (plaintext NCAs)"));
+    }
+
+    #[test]
+    fn render_nx_firmware_shows_version_counts_and_decrypted() {
+        let info = rom_converto_lib::info::NxFirmwareInfo {
+            version: "23.0.1".to_string(),
+            major: 23,
+            minor: 0,
+            micro: 1,
+            nca_count: 238,
+            title_count: 121,
+            decrypted: true,
+        };
+        let out = render_nx_firmware(&info);
+        assert!(has_field(&out, "Version", "23.0.1"));
+        assert!(has_field(&out, "NCA files", "238"));
+        assert!(has_field(&out, "Titles", "121"));
+        assert!(has_field(&out, "Decrypted", "yes"));
     }
 
     #[test]

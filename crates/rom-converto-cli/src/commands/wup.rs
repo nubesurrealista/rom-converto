@@ -1,15 +1,19 @@
 use crate::commands::info_command::InfoCommand;
-use crate::commands::{BatchArgs, ConflictArgs, ConflictPolicyArg, OutputArgs};
+use crate::commands::{
+    BatchArgs, ConflictArgs, ConflictPolicyArg, KeysArgs, OutputArgs, SourceArgs,
+};
 use clap::{Parser, Subcommand};
 use rom_converto_lib::util::CancelToken;
 use std::path::PathBuf;
 
 use crate::commands::support::{
-    ALL_IMAGE_EXTS, DispatchCtx, require_dir, require_info_input, require_input, save_wup_image,
+    ALL_IMAGE_EXTS, DispatchCtx, require_dir, require_input, save_wup_image,
 };
 use crate::util::{ensure_input_exists, resolve_policy};
 use crate::{batch, config, info_print};
 use anyhow::Result;
+use rom_converto_lib::keys::console::{Console, prepare};
+use rom_converto_lib::nintendo::wup::disc::DiscKeySource;
 use rom_converto_lib::nintendo::wup::verify_wup_async;
 use rom_converto_lib::runner::models::{RunOptions, WupTitleInputOption};
 use rom_converto_lib::util::ConflictPolicy;
@@ -18,6 +22,7 @@ use rom_converto_lib::util::ConflictPolicy;
 #[derive(Subcommand, Debug, Eq, PartialEq)]
 pub enum WupCommands {
     Compress(CompressWupCommand),
+    CdnToWua(CdnToWuaCommand),
     Decrypt(DecryptWupCommand),
     ToWux(ToWuxCommand),
     ToWud(ToWudCommand),
@@ -30,11 +35,11 @@ pub enum WupCommands {
 #[command(
     long_about = "Verify Wii U content integrity by recomputing each content's SHA-1 against the TMD content hashes\n\n\
 For NUS directories and .wud / .wux discs, every raw-mode content is decrypted and its SHA-1 compared against the TMD hash. Hashed-mode content is reported as skipped (its TMD hash covers the hash tree, not the content). .wua and loadiine inputs are already decrypted and carry no TMD, so they get a structural readability check only.\n\n\
-Disc images resolve their 16-byte master key automatically: --key, a sibling <input>.key or game.key, the built-in key database matched by filename, then an automatic probe of the built-in database.",
-    after_long_help = "EXAMPLES:\n  NUS directory: rom-converto wup verify ./title_dir\n  Disc with key: rom-converto wup verify --key game.key game.wud\n  Whole folder:  rom-converto wup verify -R ./titles\n"
+Disc images resolve their 16-byte master key automatically. --key is the only source when given. Otherwise rom-converto tries <input>.key and game.key beside the input, then wiiu_disc.keys and Cemu keys.txt in the input folder, the executable folder, the current folder and the config folder, then the built-in key database, and uses the first key that decrypts the disc. See docs/keys.md.",
+    after_long_help = "EXAMPLES:\n  NUS directory: rom-converto wup verify ./title_dir\n  Disc with key: rom-converto wup verify --key game.key game.wud\n  Whole folder:  rom-converto wup verify -R ./titles\n  Key list:      rom-converto wup verify -R ./titles --key wiiu_disc.keys\n"
 )]
 pub struct VerifyWupCommand {
-    /// Disc master key file (.wud / .wux only). Resolved automatically if omitted: sibling `<input>.key` or `game.key`, then the built-in key database by filename, then a probe of the built-in database
+    /// Disc key file (.wud / .wux only): a raw 16-byte .key, a hex key, or a disc key list such as wiiu_disc.keys or Cemu keys.txt. Only this file is used, and each disc takes the key from it that decrypts the disc, so one list serves a whole --recursive run. Optional: when omitted, the key is searched beside the input, in wiiu_disc.keys and keys.txt files and in the built-in database
     #[arg(long = "key", value_name = "KEYFILE")]
     pub key: Option<PathBuf>,
 
@@ -49,6 +54,9 @@ pub struct VerifyWupCommand {
     /// Maximum directory depth when --recursive is set. 1 = top level only. Omit for unlimited
     #[arg(long = "max-depth", value_name = "N", requires = "recursive")]
     pub max_depth: Option<usize>,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
 }
 
 /// Decrypt a NUS-format Wii U title directory into a loadiine-style `meta/code/content` tree that Cemu can load directly
@@ -77,6 +85,9 @@ pub struct DecryptWupCommand {
         conflicts_with = "on_conflict"
     )]
     pub force: bool,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
 }
 
 /// Compress one or more Wii U titles into a Cemu-compatible .wua archive
@@ -87,12 +98,14 @@ pub struct DecryptWupCommand {
                   - loadiine directory: already-decrypted `meta/`, `code/`, `content/`\n  \
                   - NUS directory: `title.tmd`, `title.tik`, `*.app` (auto-decrypted)\n  \
                   - disc image: `.wud` or `.wux` file (requires per-disc key)\n\n\
-                  Disc images resolve their 16-byte master key automatically. Keys are\n  \
-                  resolved in order:\n  \
-                  1. `--key` flag, paired positionally with disc inputs\n  \
-                  2. sibling `<input>.key` file, or `game.key` in the same directory\n  \
-                  3. built-in key database, matched by filename\n  \
-                  4. built-in key database, probed against the disc\n\n\
+                  Disc images resolve their 16-byte master key automatically. A `--key`\n  \
+                  flag, paired positionally with disc inputs, is the only source for its\n  \
+                  disc. Otherwise keys are tried in order, and the first that decrypts\n  \
+                  the disc wins:\n  \
+                  1. `<input>.key`, then `game.key` beside the input\n  \
+                  2. `wiiu_disc.keys` and Cemu `keys.txt` in the input folder, the\n     \
+                  executable folder, the current folder and the config folder\n  \
+                  3. built-in key database, matched by filename, then probed\n\n\
                   Multiple titles (base + update + DLC) can be bundled into a single\n\
                   archive by passing each input as a separate positional argument.",
     after_long_help = "EXAMPLES:\n  Single title:    rom-converto wup compress -o game.wua ./title_base\n  Disc with key:   rom-converto wup compress -o game.wua --key game.key game.wud\n  Bundle titles:   rom-converto wup compress -o game.wua ./title_base ./title_update ./title_dlc\n"
@@ -111,7 +124,7 @@ pub struct CompressWupCommand {
     )]
     pub level: Option<i32>,
 
-    /// Disc master key file path(s). Applies only to disc image inputs. When supplied multiple times, keys are paired with disc inputs in the order they appear on the command line; the Nth `--key` applies to the Nth disc input. Non-disc inputs silently skip past their positional slot. Omit entirely to let the loader resolve automatically: sibling `<input>.key` or `game.key`, then the built-in key database by filename, then a probe of the built-in database
+    /// Disc key file(s): a raw 16-byte .key, a hex key, or a disc key list such as wiiu_disc.keys or Cemu keys.txt. Applies only to disc image inputs. When supplied multiple times, keys are paired with disc inputs in the order they appear on the command line; the Nth `--key` applies to the Nth disc input. Non-disc inputs silently skip past their positional slot. A disc with a `--key` uses only that file. Omit entirely to search automatically: `<input>.key` or `game.key` beside the input, then wiiu_disc.keys and keys.txt files, then the built-in key database
     #[arg(long = "key", value_name = "KEYFILE")]
     pub key: Vec<PathBuf>,
 
@@ -121,6 +134,55 @@ pub struct CompressWupCommand {
 
     #[command(flatten)]
     pub conflict: ConflictArgs,
+
+    #[command(flatten)]
+    pub source: SourceArgs,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
+}
+
+/// Convert a Wii U CDN title to a .wua archive
+#[derive(Parser, Debug, Clone, Eq, PartialEq)]
+#[command(
+    long_about = "Convert a Wii U CDN title to a .wua archive\n\nThe input is a folder holding the title's TMD (tmd, title.tmd or tmd.<N>), an optional ticket (cetk, title.tik or cetk.<N>) and its encrypted contents, or a zip, 7z, tar, or rar archive holding one such title. Without a ticket the title key is derived from the title ID, which needs a build with embedded keys or a key file.",
+    after_long_help = "EXAMPLES:\n  Single folder:   rom-converto wup cdn-to-wua ./cdn-content\n  Explicit output: rom-converto wup cdn-to-wua ./cdn-content game.wua\n  Archive:         rom-converto wup cdn-to-wua ./game.zip\n  Whole folder:    rom-converto wup cdn-to-wua -R ./cdn-dumps --output-dir ./wua\n"
+)]
+pub struct CdnToWuaCommand {
+    /// Path to the CDN title folder, or a zip, 7z, tar, or rar archive holding one CDN title
+    #[arg(value_name = "CDN_DIR")]
+    pub cdn_dir: PathBuf,
+
+    /// Output .wua file path, defaults to the folder or archive name with .wua extension
+    #[arg(value_name = "OUTPUT")]
+    pub output: Option<PathBuf>,
+
+    /// Output .wua file path, defaults to the folder or archive name with .wua extension
+    #[arg(
+        short = 'o',
+        long = "output",
+        value_name = "OUTPUT",
+        conflicts_with = "output"
+    )]
+    pub output_flag: Option<PathBuf>,
+
+    /// Write output into this directory using the derived filename. Created if missing. Works with --recursive
+    #[arg(long = "output-dir", value_name = "DIR", conflicts_with_all = ["output", "output_flag"])]
+    pub output_dir: Option<PathBuf>,
+
+    /// Clean up after conversion by removing the original CDN files. A folder or archive is removed only when it holds nothing but the title; a multi-volume rar set is always kept
+    #[arg(long, short = 'C', default_value = "false")]
+    pub cleanup: bool,
+
+    /// Convert each title folder and each CDN title archive (zip, 7z, tar, rar) directly inside CDN_DIR to its own .wua file
+    #[arg(long, short = 'R', default_value = "false")]
+    pub recursive: bool,
+
+    #[command(flatten)]
+    pub conflict: ConflictArgs,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
 }
 
 /// Compress a .wud disc image to a WUX container
@@ -159,6 +221,9 @@ pub struct ToWuxCommand {
 
     #[command(flatten)]
     pub batch: BatchArgs,
+
+    #[command(flatten)]
+    pub source: SourceArgs,
 }
 
 /// Decompress a WUX container back to a plain .wud disc image
@@ -197,6 +262,9 @@ pub struct ToWudCommand {
 
     #[command(flatten)]
     pub batch: BatchArgs,
+
+    #[command(flatten)]
+    pub source: SourceArgs,
 }
 
 /// Runs one `wup` subcommand.
@@ -266,11 +334,40 @@ pub async fn run(command: WupCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 .first()
                 .cloned()
                 .unwrap_or_else(|| cmd.output.clone());
+            cmd.source.apply(&mut options);
+            options.keys = cmd.keys.keys;
             batch::run(&run, "wup.compress", input, Some(cmd.output), options).await?;
+        }
+        WupCommands::CdnToWua(cmd) => {
+            let eff = &effective.wup;
+            require_input(&cmd.cdn_dir, cmd.recursive)?;
+            let mut options = RunOptions::from(batch::Common {
+                recursive: cmd.recursive,
+                output_dir: cmd.output_dir,
+                output_template: None,
+                max_depth: None,
+                report: None,
+                policy: resolve_policy(
+                    cmd.conflict.on_conflict,
+                    cmd.conflict.force,
+                    config::policy_fallback(&eff.on_conflict)?,
+                ),
+                skip_space_check,
+            });
+            options.cleanup = Some(cmd.cleanup);
+            options.keys = cmd.keys.keys;
+            batch::run(
+                &run,
+                "wup.cdn_to_wua",
+                cmd.cdn_dir,
+                cmd.output_flag.or(cmd.output),
+                options,
+            )
+            .await?;
         }
         WupCommands::Decrypt(cmd) => {
             ensure_input_exists(&cmd.input)?;
-            let options = RunOptions::from(batch::Common {
+            let mut options = RunOptions::from(batch::Common {
                 recursive: false,
                 output_dir: None,
                 output_template: None,
@@ -279,12 +376,13 @@ pub async fn run(command: WupCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 policy: resolve_policy(Some(cmd.on_conflict), cmd.force, ConflictPolicy::Error),
                 skip_space_check,
             });
+            options.keys = cmd.keys.keys;
             batch::run(&run, "wup.decrypt", cmd.input, Some(cmd.output), options).await?;
         }
         WupCommands::ToWux(cmd) => {
             let eff = &effective.wup;
             require_input(&cmd.input, cmd.recursive)?;
-            let options = RunOptions::from(batch::Common {
+            let mut options = RunOptions::from(batch::Common {
                 recursive: cmd.recursive,
                 output_dir: cmd.out.output_dir,
                 output_template: cmd.out.output_template,
@@ -297,6 +395,7 @@ pub async fn run(command: WupCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 ),
                 skip_space_check,
             });
+            cmd.source.apply(&mut options);
             batch::run(
                 &run,
                 "wup.to_wux",
@@ -309,7 +408,7 @@ pub async fn run(command: WupCommands, ctx: DispatchCtx<'_>) -> Result<()> {
         WupCommands::ToWud(cmd) => {
             let eff = &effective.wup;
             require_input(&cmd.input, cmd.recursive)?;
-            let options = RunOptions::from(batch::Common {
+            let mut options = RunOptions::from(batch::Common {
                 recursive: cmd.recursive,
                 output_dir: cmd.out.output_dir,
                 output_template: cmd.out.output_template,
@@ -322,6 +421,7 @@ pub async fn run(command: WupCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 ),
                 skip_space_check,
             });
+            cmd.source.apply(&mut options);
             batch::run(
                 &run,
                 "wup.to_wud",
@@ -338,16 +438,25 @@ pub async fn run(command: WupCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                     &progress,
                     &total_progress,
                     &cmd.input,
+                    cmd.key,
+                    cmd.keys.keys.as_deref(),
                     cmd.max_depth,
                     &cancel,
                 )
                 .await?
             } else {
                 ensure_input_exists(&cmd.input)?;
-                let resolved = rom_converto_lib::util::resolve_input(&cmd.input, &["wud", "wux"])?;
+                prepare(
+                    cmd.keys.keys.as_deref(),
+                    Some(&cmd.input),
+                    Some(Console::WiiU),
+                )?;
+                let resolved =
+                    rom_converto_lib::util::resolve_input(&cmd.input, &["wud", "wux"], &cancel)?;
+                let key = DiscKeySource::new(&cmd.input, resolved.path(), cmd.key);
                 let result = verify_wup_async(
                     resolved.path().to_path_buf(),
-                    cmd.key,
+                    key,
                     &progress,
                     CancelToken::new(),
                 )
@@ -369,14 +478,12 @@ pub async fn run(command: WupCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 }
             }
         }
-        WupCommands::Info(cmd) => {
-            let input = require_info_input(&cmd.input)?;
-            ensure_input_exists(input)?;
-            let resolved = rom_converto_lib::util::resolve_input(input, ALL_IMAGE_EXTS)?;
-            let info = rom_converto_lib::nintendo::wup::info::read_info(
-                resolved.path(),
-                cmd.keys.as_deref(),
-            )?;
+        WupCommands::Info(mut cmd) => {
+            cmd.reroute_disc_key();
+            let input = cmd.prepared_input(Some(Console::WiiU))?;
+            let resolved = rom_converto_lib::util::resolve_input(input, ALL_IMAGE_EXTS, &cancel)?;
+            let key = DiscKeySource::new(input, resolved.path(), cmd.key.clone());
+            let info = rom_converto_lib::nintendo::wup::info::read_info(resolved.path(), &key)?;
             if let Some(dir) = &cmd.save_icon {
                 save_wup_image(&info, dir)?;
             }
@@ -448,6 +555,29 @@ mod tests {
         };
         assert_eq!(c.output, PathBuf::from("out_dir"));
         assert_eq!(c.input, PathBuf::from("input_dir"));
+    }
+
+    #[test]
+    fn cdn_to_wua_recursive_parses_on_conflict() {
+        let h = Harness::parse_from(["bin", "cdn-to-wua", "-R", "./cdn", "--on-conflict", "skip"]);
+        let WupCommands::CdnToWua(c) = h.cmd else {
+            panic!("expected CdnToWua");
+        };
+        assert_eq!(c.cdn_dir, PathBuf::from("./cdn"));
+        assert!(c.recursive);
+        assert!(!c.cleanup);
+        assert_eq!(c.conflict.on_conflict, Some(ConflictPolicyArg::Skip));
+    }
+
+    #[test]
+    fn cdn_to_wua_parses_cleanup_and_output_dir() {
+        let h = Harness::parse_from(["bin", "cdn-to-wua", "-C", "--output-dir", "out", "game.zip"]);
+        let WupCommands::CdnToWua(c) = h.cmd else {
+            panic!("expected CdnToWua");
+        };
+        assert!(c.cleanup);
+        assert!(!c.recursive);
+        assert_eq!(c.output_dir, Some(PathBuf::from("out")));
     }
 
     #[test]

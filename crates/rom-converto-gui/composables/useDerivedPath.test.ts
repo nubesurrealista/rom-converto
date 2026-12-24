@@ -9,6 +9,7 @@ import {
   deriveCuePath,
   deriveDecryptedPath,
   deriveDiscIsoPath,
+  deriveDiscPath,
   deriveDnspPath,
   deriveEncryptedPath,
   deriveGodDir,
@@ -16,6 +17,9 @@ import {
   deriveNszPath,
   deriveNxMergedPath,
   deriveNxSplitDir,
+  deriveNxExtractDir,
+  derivePatchedPath,
+  derivePbpDir,
   deriveRvzPath,
   deriveWuaPath,
   deriveWupDiscPath,
@@ -116,11 +120,44 @@ describe("plain image inputs keep extension replacement", () => {
   });
 });
 
+describe("disc format derivation", () => {
+  it.each(["iso", "wbfs", "gcz", "wia", "rvz"] as const)("derives %s output", (format) => {
+    expect(deriveDiscPath("game.rvz", format)).toBe(`game.${format}`);
+    expect(deriveDiscPath(`${DOTTED}.zip`, format)).toBe(`${DOTTED}.${format}`);
+  });
+
+  it.each(["iso", "wbfs", "gcz", "wia", "rvz"] as const)("strips the NKit suffix for %s", (format) => {
+    expect(deriveDiscPath("game.nkit.iso", format)).toBe(`game.${format}`);
+    expect(deriveDiscPath("game.NKit.GCZ", format)).toBe(`game.${format}`);
+    expect(deriveDiscPath(`${DOTTED}.nkit.iso.zip`, format)).toBe(`${DOTTED}.${format}`);
+  });
+
+  it("keeps existing disc and RVZ helpers consistent", () => {
+    expect(deriveDiscIsoPath("game.nkit.gcz")).toBe("game.iso");
+    expect(deriveRvzPath("game.nkit.iso")).toBe("game.rvz");
+    expect(deriveDiscPath("game.nkit edition.iso", "wia")).toBe("game.nkit edition.wia");
+  });
+});
+
 describe("merged cue derivation", () => {
   it("keeps dots in the stem while stripping the track tag", () => {
     expect(deriveMergedCuePath("10.000 Bullets (Track 1).cue")).toBe(
       "10.000 Bullets (merged).cue",
     );
+  });
+});
+
+describe("patched ROM derivation", () => {
+  it.each([
+    ["Game.sfc", "Hack v1.2.bps", "Hack v1.2.sfc"],
+    ["game.sfc", "GAME.ips", "GAME (patched).sfc"],
+    ["rom", "fix.ips", "fix"],
+    ["/roms/Game.sfc", "", ""],
+    ["/roms/Game.zip", "/patches/fix.ips", ""],
+    ["D:\\roms\\Game.sfc", "E:\\patches\\Hack v1.2.bps", "D:\\roms\\Hack v1.2.sfc"],
+    ["/roms/Game.SFC", "/patches/fix.ips", "/roms/fix.SFC"],
+  ])("derives the patched path for %s and %s", (input, patchFile, expected) => {
+    expect(derivePatchedPath(input, patchFile)).toBe(expected);
   });
 });
 
@@ -151,6 +188,15 @@ describe("god dir derivation", () => {
 	});
 });
 
+describe("pbp dir derivation", () => {
+  it("appends _psp to the stem of a cue, chd or playlist", () => {
+    expect(derivePbpDir("/roms/Game (Disc 1).cue")).toBe("/roms/Game (Disc 1)_psp");
+    expect(derivePbpDir("game.m3u")).toBe("game_psp");
+    expect(derivePbpDir("/roms/game.cue.zip")).toBe("/roms/game_psp");
+    expect(derivePbpDir("/roms/game.chd.7z")).toBe("/roms/game_psp");
+	});
+});
+
 describe("nx merge and split derivation", () => {
   it("drops the input extension and keeps the merged name beside the input", () => {
     expect(deriveNxMergedPath("D:\\switch\\Game.nsp", "nsp")).toBe(
@@ -159,6 +205,13 @@ describe("nx merge and split derivation", () => {
     expect(deriveNxSplitDir("D:\\switch\\Game.xci")).toBe(
       "D:\\switch\\Game_split",
     );
+  });
+
+  it("derives the extract directory from the first input's stem", () => {
+    expect(deriveNxExtractDir("D:\\switch\\Game.nsp")).toBe("D:\\switch\\Game");
+    expect(deriveNxExtractDir("/roms/Game [0100][v0].xci")).toBe("/roms/Game [0100][v0]");
+    expect(deriveNxExtractDir("Game.nsp.zip")).toBe("Game");
+    expect(deriveNxExtractDir(`${DOTTED}.zip`)).toBe(DOTTED);
   });
 
   it("takes the container extension from the chosen format", () => {

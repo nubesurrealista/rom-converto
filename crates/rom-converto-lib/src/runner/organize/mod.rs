@@ -16,7 +16,10 @@
 //! run still hashes every unit and queries the Playmatch API; playlists are
 //! only written on real runs.
 
+mod bundle;
+pub(super) mod cdn;
 mod clean;
+mod cue_set;
 mod dat_match;
 mod headers;
 mod input;
@@ -33,15 +36,15 @@ use super::models::{
     RunResponse, RunRow, RunStatus, VERIFIED_VALID, VerifyVerdict,
 };
 use super::ops::{
-    batch_message, conflict_policy, elapsed_ms, required_input, run_single_request,
+    batch_message, conflict_policy, console_of, elapsed_ms, required_input, run_single_request,
     totals_for_records,
 };
 use super::{RUN_SCHEMA, invalid_arg, is_cancelled_error, planned_verb};
 use crate::dat::units::DatUnit;
 use crate::playlist::{PlaylistMode, PlaylistOptions, PlaylistPlan, plan_playlists};
 use crate::util::{
-    CancelToken, Cancelled, ConflictPolicy, FileStatus, OutputExists, PlanDecision,
-    ProgressReporter, ReportRecord, ReportRecordInput, ResolvedInput, ZipFormat,
+    ArchiveFormat, CancelToken, Cancelled, ConflictPolicy, FileStatus, OutputExists, PlanDecision,
+    ProgressReporter, ReportRecord, ReportRecordInput, ResolvedInput,
 };
 use anyhow::{Context, Result};
 use dat_match::DatNaming;
@@ -56,7 +59,7 @@ use tokio::io::AsyncReadExt;
 const DEFAULT_OUTPUT_TEMPLATE: &str = "{console}/{basename}.{ext}";
 
 /// Output extensions that count as disc images for playlist grouping.
-const PLAYLIST_DISC_EXTS: &[&str] = &["chd", "cue", "iso", "cso", "zso", "rvz"];
+const PLAYLIST_DISC_EXTS: &[&str] = &["chd", "cue", "gdi", "iso", "cso", "zso", "rvz"];
 
 /// Longest existing `.m3u` held for the byte-identical comparison, matching
 /// the bounded-line cap used for sheets; anything larger warns and counts as
@@ -101,7 +104,7 @@ pub(crate) async fn organize(
     // a bad glob, regex, link mode, or format is an invalid argument. The
     // parsed values flow into planning and placement, which never re-parse.
     patch::PatchIndex::validate_paths(req.options.patch.as_deref().unwrap_or(&[]))?;
-    let zip_format = place::zip_format(&req.options)?;
+    let archive_format = place::archive_format(&req.options)?;
     let link_mode = place::link_mode(&req.options)?;
     let delete_dirs = clean::move_delete_dirs(&req.options)?;
     let clean_options = clean::CleanOptions::from_options(&req.options)?;
@@ -143,10 +146,29 @@ pub(crate) async fn organize(
     {
         return Err(invalid_arg("single/prefer options need dat"));
     }
+    if req.options.bundle == Some(true) && req.options.no_decrypt == Some(true) {
+        return Err(invalid_arg(
+            "--bundle cannot be combined with --no-decrypt: bundles need decrypted members",
+        ));
+    }
+    if req.options.bundle == Some(true) && req.options.no_compress == Some(true) {
+        return Err(invalid_arg(
+            "--bundle cannot be combined with --no-compress: bundles need compressed members",
+        ));
+    }
 
     let scanned = crate::dat::units::collect_units(&root, req.options.max_depth, &cancel)
         .await
         .with_context(|| format!("scanning {}", root.display()))?;
+    // A CDN title folder is one unit before claims and exclusions see its
+    // files, so they are claimed once and excluded together.
+    let (scanned, cdn_warnings) = {
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || cdn::group_titles(scanned, &cancel)).await??
+    };
+    for warning in &cdn_warnings {
+        progress.warn(warning);
+    }
     // Capture every scanned unit's files before exclusions drop them: clean
     // must never eat a file the scan saw just because this run excluded it.
     let scanned_sources: Vec<PathBuf> = scanned.iter().flat_map(unit_source_files).collect();
@@ -198,7 +220,7 @@ pub(crate) async fn organize(
 
     // Phase 1: plan every unit, compute archive member facts, then retain a
     // bounded prefix of real-run stagings for execution.
-    let (mut plans, mut stagings) = plan::plan_units(
+    let (mut plans, mut stagings, mut ctr_titles) = plan::plan_units(
         &req,
         &units,
         &root,
@@ -210,6 +232,11 @@ pub(crate) async fn organize(
         &cancel,
     )
     .await?;
+    // Under `bundle`, a title only 3DS keys decrypt bundles when its unit
+    // finds them.
+    bundle::settle_keys(&mut ctr_titles, &units, req.options.keys.as_deref());
+    let bundle_member = |plan: &UnitPlan| bundle::bundle_title(plan, &ctr_titles);
+    let bundle_title = |plan: &UnitPlan| bundle_member(plan).map(|(id, _)| id);
 
     // Phase 2: the global passes, in fixed order. Matching runs before patch
     // expansion, so `plans` holds only base plans here.
@@ -227,8 +254,11 @@ pub(crate) async fn organize(
         vec![DatNaming::default(); units.len()]
     };
     select::apply_filters(&mut plans, &filters);
-    select::apply_single(&mut plans, &preferences);
+    select::apply_single(&mut plans, &preferences, &bundle_title);
     select::dedupe_by_game(&mut plans, &preferences);
+    // Titles are borrowed once the selection passes settled which games this
+    // run organizes, and before patch expansion adds plans per unit.
+    let borrowed = plan::borrow_base_titles(&mut plans);
     // Patch matching uses plan-time CRCs for staged archive members and
     // streams plain-file CRCs only for the surviving plans.
     let crcs = if patch_index.is_empty() {
@@ -243,13 +273,19 @@ pub(crate) async fn organize(
         req.options.patch_only == Some(true),
     );
     dat_match::apply_dat_naming(&mut plans, &naming);
-    plan::resolve_paths(
-        &mut plans,
-        &output_dir,
-        &template,
-        zip_exclude.as_ref(),
-        link_mode,
-    );
+    let resolve = |plans: &mut [UnitPlan]| {
+        plan::resolve_paths(
+            plans,
+            &output_dir,
+            &template,
+            archive_format.ext(),
+            zip_exclude.as_ref(),
+            link_mode,
+        )
+    };
+    resolve(&mut plans);
+    let fold_case = select::probe_case_insensitive(&output_dir);
+    plan::drop_colliding_titles(&mut plans, &borrowed, fold_case, &resolve);
     // Clean manages the template-level directory of each output; the layout
     // subdirectories below it (letter and multi-disc folders) belong to this
     // run's layout, so the dirs are captured before the layout passes
@@ -275,8 +311,7 @@ pub(crate) async fn organize(
     // stands; with one, the losers split out here and rejoin their group's
     // laid-out path below, so the post-layout pass can re-decide every
     // group.
-    let fold_case = select::probe_case_insensitive(&output_dir);
-    select::dedupe_by_path(&mut plans, &preferences, fold_case);
+    select::dedupe_by_path(&mut plans, &preferences, fold_case, &bundle_member);
     if letter_layout.is_some() || multi_disc_dirs {
         // Only a dedupe loser is Skip with a resolved path: every other skip
         // decision predates `resolve_paths`. The mask indexes the original
@@ -359,7 +394,7 @@ pub(crate) async fn organize(
                 dirs.push(dir.clone());
             }
         }
-        select::dedupe_by_path(&mut plans, &preferences, fold_case);
+        select::dedupe_by_path(&mut plans, &preferences, fold_case, &bundle_member);
     }
 
     // Phase 3: execute the surviving plans.
@@ -386,12 +421,107 @@ pub(crate) async fn organize(
             }
         }
     }
+    let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    // Under `bundle`, each 3DS title's base, newest update, and newest DLC
+    // become one bundle, or merge into the bundle the output already holds;
+    // every plan of a group now names it. Held bundles under the input root
+    // or scanned as units are never merge targets.
+    let groups = if ctr_titles.iter().any(Option::is_some) {
+        let (index, warnings) = {
+            let (output_dir, root) = (output_dir.clone(), canonical_root.clone());
+            let sources: HashSet<FileIdentity> = source_identities.keys().cloned().collect();
+            let token = cancel.clone();
+            tokio::task::spawn_blocking(move || {
+                bundle::index_bundles(
+                    &output_dir,
+                    |path| {
+                        location_under_root(path, &root)
+                            || FileIdentity::of(path)
+                                .is_some_and(|identity| sources.contains(&identity))
+                    },
+                    &token,
+                )
+            })
+            .await??
+        };
+        for warning in &warnings {
+            progress.warn(warning);
+        }
+        // An in-place unit and a source under the output folder are left
+        // where they are.
+        let mut groups = bundle::group_plans(&mut plans, &ctr_titles, &index, |plan| {
+            plan.desired.as_deref().is_some_and(|desired| {
+                !unit_files[plan.index]
+                    .iter()
+                    .any(|path| same_location(path, desired))
+            }) && !location_under_root(&plan.source, &output_dir)
+        });
+        // Every bundle a group writes or keeps has one owner: a merging
+        // group, then a group that only keeps its held bundles, then a new
+        // bundle. A later group on an owned path writes nothing, and no other
+        // plan may write there, whatever the conflict policy.
+        let mut order: Vec<usize> = (0..groups.len()).collect();
+        order.sort_by_key(|&at| (!groups[at].merge, groups[at].members.is_empty()));
+        let mut bundles: HashMap<String, PathBuf> = HashMap::new();
+        for at in order {
+            let group = &mut groups[at];
+            if !group.members.is_empty()
+                && let Some(owner) = bundles.get(&select::path_key(&group.bundle, fold_case))
+            {
+                let reason = format!("duplicate output {}", owner.display());
+                for &plan in &group.plans {
+                    if matches!(plans[plan].decision, Decision::Keep) {
+                        plans[plan].decision = Decision::Skip(reason.clone());
+                    }
+                }
+                group.members.clear();
+            }
+            for path in &group.keep {
+                bundles
+                    .entry(select::path_key(path, fold_case))
+                    .or_insert_with(|| path.clone());
+            }
+        }
+        let grouped: HashSet<usize> = groups
+            .iter()
+            .flat_map(|group| group.plans.iter().copied())
+            .collect();
+        for (at, plan) in plans.iter_mut().enumerate() {
+            if grouped.contains(&at) || !matches!(plan.decision, Decision::Keep) {
+                continue;
+            }
+            if let Some(bundle) = plan
+                .desired
+                .as_deref()
+                .and_then(|desired| bundles.get(&select::path_key(desired, fold_case)))
+            {
+                plan.decision = Decision::Skip(format!("duplicate output {}", bundle.display()));
+            }
+        }
+        // Dedupe spared the plans that may bundle; those that did not group
+        // compete for their own path again.
+        select::dedupe_by_path(&mut plans, &preferences, fold_case, &|plan| {
+            plan.desired
+                .as_deref()
+                .is_some_and(|desired| bundles.contains_key(&select::path_key(desired, fold_case)))
+                .then(|| bundle_member(plan))
+                .flatten()
+        });
+        groups
+    } else {
+        Vec::new()
+    };
+    let group_of: HashMap<usize, usize> = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(at, group)| group.plans.iter().map(move |&plan| (plan, at)))
+        .collect();
     let mut guards = WriteGuards {
         sources: &source_identities,
         realized: HashSet::new(),
         released: HashSet::new(),
         policy: conflict_policy(&req)?,
-        root: std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone()),
+        root: canonical_root,
     };
     let overlap = paths_overlap(&root, &output_dir);
     // A unit's batch bytes advance once, and its sources move out, only
@@ -440,10 +570,40 @@ pub(crate) async fn organize(
     // removal failure flips only the rows that claimed the move.
     type SettledRows = (usize, usize, Vec<(usize, bool)>);
     let mut unit_rows: Vec<SettledRows> = vec![(0, 0, Vec::new()); units.len()];
-    for plan in &plans {
+    // Rows a bundle group produced for its plans still to come.
+    let mut group_rows: HashMap<usize, OrganizeRow> = HashMap::new();
+    // The groups whose bundle this run wrote (or a dry run plans to write).
+    let mut written_groups: HashSet<usize> = HashSet::new();
+    for position in 0..plans.len() {
         if cancel.is_cancelled() {
             return Err(Cancelled.into());
         }
+        // A bundle group runs whole at its first plan, so every unit of the
+        // group settles only after the bundle is written.
+        if let Some(&group) = group_of.get(&position)
+            && !group_rows.contains_key(&position)
+        {
+            let (rows, written) = execute_group(
+                &req,
+                &groups[group],
+                &mut plans,
+                &units,
+                &unit_files,
+                &mut stagings,
+                archive_format,
+                link_mode,
+                &mut guards,
+                progress,
+                file_progress.as_ref(),
+                &cancel,
+            )
+            .await?;
+            group_rows.extend(rows);
+            if written {
+                written_groups.insert(group);
+            }
+        }
+        let plan = &plans[position];
         let unit = &units[plan.index];
         let unit_started = Instant::now();
         // The write guards: an existing output that is another unit's
@@ -467,40 +627,25 @@ pub(crate) async fn organize(
         } else {
             None
         };
-        let row = match refused {
+        // A group's row already went through the group's own guards.
+        let row = match group_rows.remove(&position).or(refused) {
             Some(row) => row,
             None => {
-                // A fallback extraction can run short of temp space while
-                // other units' stagings are retained: free them all and run
-                // the unit once more.
-                let row = loop {
-                    let row = execute_unit(
-                        &req,
-                        plan,
-                        stagings[plan.index].as_ref(),
-                        unit,
-                        own_sources,
-                        zip_format,
-                        link_mode,
-                        &guards,
-                        convert_keep_reason.clone(),
-                        progress,
-                        file_progress.as_ref(),
-                        &cancel,
-                    )
-                    .await;
-                    match &row {
-                        Err(err)
-                            if err
-                                .chain()
-                                .any(|cause| cause.is::<crate::util::TempSpaceShortfall>())
-                                && stagings.iter().any(Option::is_some) =>
-                        {
-                            stagings.iter_mut().for_each(|staging| *staging = None);
-                        }
-                        _ => break row,
-                    }
-                };
+                let row = execute_unit_retrying(
+                    &req,
+                    plan,
+                    &mut stagings,
+                    unit,
+                    own_sources,
+                    archive_format,
+                    link_mode,
+                    &guards,
+                    convert_keep_reason.clone(),
+                    progress,
+                    file_progress.as_ref(),
+                    &cancel,
+                )
+                .await;
                 match row {
                     Ok(row) => row,
                     Err(err) if is_cancelled_error(&err) || cancel.is_cancelled() => {
@@ -524,11 +669,16 @@ pub(crate) async fn organize(
         // Every non-failed row with a disc-image output feeds playlist
         // planning: skipped-but-valid outputs and dry-run plans count too.
         // The same rows join the realized set: a later unit desiring the
-        // same file by identity is refused above.
+        // same file by identity is refused above. A group's skip row only
+        // names its bundle; a group that writes realized the path itself.
         if row.status != FileStatus::Failed
+            && !(row.status == FileStatus::Skipped && group_of.contains_key(&position))
             && let Some(output) = &row.output
         {
             guards.realized(output);
+            for track in cue_set::track_outputs(plan, unit, output) {
+                guards.realized(&track);
+            }
             if let Some(dir) = output.parent()
                 && PLAYLIST_DISC_EXTS.contains(&ext_of(output))
             {
@@ -562,11 +712,15 @@ pub(crate) async fn organize(
             // in both cases the unit's own original must stay.
             if move_source && keep_count > 0 && ok_rows == keep_count && !base_lost {
                 let state = &unit_rows[plan.index];
-                let outputs: Vec<PathBuf> = state
-                    .2
-                    .iter()
-                    .filter_map(|&(index, _)| rows[index].output.clone())
-                    .collect();
+                // Rows follow plans one to one, so a row's plan shares its
+                // index; a copied set's tracks are outputs too.
+                let mut outputs: Vec<PathBuf> = Vec::new();
+                for &(index, _) in &state.2 {
+                    if let Some(output) = &rows[index].output {
+                        outputs.extend(cue_set::track_outputs(&plans[index], unit, output));
+                        outputs.push(output.clone());
+                    }
+                }
                 // Child records can claim success without the output landing
                 // on disk; never delete sources for an output that is not
                 // there (a link is checked by its own path).
@@ -584,7 +738,7 @@ pub(crate) async fn organize(
                     // An archive holding several entries is never removed:
                     // every entry this run did not place would be destroyed
                     // with it.
-                    match archive_member_note(unit).await {
+                    match archive_member_note(unit, cdn::is_cdn(&plan.action)).await {
                         Some(note) => {
                             if !dry_run {
                                 progress.warn(&note);
@@ -712,8 +866,18 @@ pub(crate) async fn organize(
     // scan's sources. The playlist additions below join `clean`'s copy only:
     // a planned playlist is keep-eligible just until it stops being derived,
     // so a stale one must stay deletable.
-    let mut unit_keep = clean_keep_set(&plans, &rows);
+    let mut unit_keep = clean_keep_set(&plans, &rows, &units);
     unit_keep.extend(scanned_sources.iter().cloned());
+    unit_keep.extend(groups.iter().flat_map(|group| group.keep.iter().cloned()));
+    // A grouped plan's output from before grouping stays while no bundle
+    // holds the plan: its bundle was not written, or the plan failed.
+    for (at, group) in groups.iter().enumerate() {
+        for (position, flat) in &group.flat {
+            if !written_groups.contains(&at) || rows[*position].status == FileStatus::Failed {
+                unit_keep.insert(flat.clone());
+            }
+        }
+    }
     // Files a dry-run clean only planned to remove: the post-clean playlist
     // scan must ignore them, so staleness previews what a real run sees.
     let mut clean_planned_deletes: BTreeSet<PathBuf> = BTreeSet::new();
@@ -943,6 +1107,7 @@ pub(crate) async fn organize(
 
 fn dry_run_needs_member(
     plan: &UnitPlan,
+    unit: &DatUnit,
     policy: ConflictPolicy,
     desired: &Path,
     guards: &WriteGuards<'_>,
@@ -951,11 +1116,282 @@ fn dry_run_needs_member(
         Action::Convert { op, .. } => matches!(*op, "dol.migrate" | "rvl.migrate"),
         Action::Zip | Action::Copy | Action::Link => {
             policy == ConflictPolicy::OverwriteInvalid
-                && desired.exists()
+                && cue_set::output_exists(plan, unit, desired)
                 && !guards.is_released(desired)
         }
     };
     action_needs_member || plan.patch.is_some()
+}
+
+/// [`execute_unit`] with the unit's retained staging. A fallback extraction
+/// can run short of temp space while other units' stagings are retained:
+/// it frees them all and runs the unit once more.
+#[allow(clippy::too_many_arguments)]
+async fn execute_unit_retrying(
+    req: &RunRequest,
+    plan: &UnitPlan,
+    stagings: &mut [Option<ResolvedInput>],
+    unit: &DatUnit,
+    own_sources: &[PathBuf],
+    archive_format: ArchiveFormat,
+    link_mode: Option<LinkMode>,
+    guards: &WriteGuards<'_>,
+    convert_keep_reason: Option<RefusalCause>,
+    progress: &dyn ProgressReporter,
+    file_progress: &dyn ProgressReporter,
+    cancel: &CancelToken,
+) -> Result<OrganizeRow> {
+    loop {
+        let row = execute_unit(
+            req,
+            plan,
+            stagings[plan.index].as_ref(),
+            unit,
+            own_sources,
+            archive_format,
+            link_mode,
+            guards,
+            convert_keep_reason.clone(),
+            progress,
+            file_progress,
+            cancel,
+        )
+        .await;
+        match &row {
+            Err(err)
+                if err
+                    .chain()
+                    .any(|cause| cause.is::<crate::util::TempSpaceShortfall>())
+                    && stagings.iter().any(Option::is_some) =>
+            {
+                stagings.iter_mut().for_each(|staging| *staging = None);
+            }
+            _ => return row,
+        }
+    }
+}
+
+/// Runs a bundle group whole: converts each member into a private scratch
+/// folder beside the bundle, then writes the bundle from them and the held
+/// entries it keeps. Returns a row for every plan of the group, each naming
+/// the bundle, and whether the bundle was written (a dry run: would be). A
+/// new bundle follows `on_conflict` when its path holds another file; a
+/// merge rewrites its bundle whatever the policy. A dry run plans the rows
+/// and writes nothing.
+#[allow(clippy::too_many_arguments)]
+async fn execute_group(
+    req: &RunRequest,
+    group: &bundle::Group,
+    plans: &mut [UnitPlan],
+    units: &[DatUnit],
+    unit_files: &[Vec<PathBuf>],
+    stagings: &mut [Option<ResolvedInput>],
+    archive_format: ArchiveFormat,
+    link_mode: Option<LinkMode>,
+    guards: &mut WriteGuards<'_>,
+    progress: &dyn ProgressReporter,
+    file_progress: &dyn ProgressReporter,
+    cancel: &CancelToken,
+) -> Result<(Vec<(usize, OrganizeRow)>, bool)> {
+    let started = Instant::now();
+    let mut written = false;
+    let dry_run = req.dry_run;
+    let mut target = group.bundle.clone();
+    // Set when every member gets the same row: nothing is converted.
+    let mut uniform: Option<(FileStatus, String)> = None;
+    if !group.merge {
+        match crate::util::resolve_conflict(&group.bundle, guards.policy)
+            .map_err(anyhow::Error::from)
+        {
+            Ok(crate::util::ConflictResolution::Write(path)) => target = path,
+            Ok(crate::util::ConflictResolution::Skip) => {
+                uniform = Some((FileStatus::Skipped, "output exists".to_string()));
+            }
+            Err(err) if OutputExists::in_chain(&err) => {
+                progress.warn(&err.to_string());
+                uniform = Some((FileStatus::Skipped, "output exists".to_string()));
+            }
+            Err(err) => uniform = Some((FileStatus::Failed, plan::error_detail(&err))),
+        }
+    }
+    if uniform.is_none()
+        && target == group.bundle
+        && let Some(&(first, _)) = group.members.first()
+        && let Some(cause) =
+            guards.would_refuse_cause(&plans[first], &unit_files[plans[first].index])
+    {
+        uniform = Some((
+            FileStatus::Failed,
+            WriteGuards::refusal_detail(&cause, &group.bundle),
+        ));
+    }
+    let row_of = |plans: &[UnitPlan], index: usize, status: FileStatus, detail: String| {
+        let plan = &plans[index];
+        let unit = &units[plan.index];
+        OrganizeRow {
+            input: unit.display_path().to_path_buf(),
+            output: None,
+            console: plan.tokens.console.clone(),
+            action: if status == FileStatus::Skipped {
+                "skip".to_string()
+            } else {
+                action_label(&plan.action)
+            },
+            status,
+            planned: dry_run,
+            verify: None,
+            detail: Some(detail),
+            input_bytes: unit.size_bytes(),
+            output_bytes: 0,
+            elapsed_ms: elapsed_ms(started),
+        }
+    };
+
+    // A bundle takes only decrypted members: an image the plan decrypts
+    // fails its own row when it cannot be, instead of being compressed
+    // still encrypted.
+    let decrypt_req = RunRequest {
+        options: RunOptions {
+            allow_encrypted: Some(false),
+            ..req.options.clone()
+        },
+        ..req.clone()
+    };
+    let mut member_rows = Vec::with_capacity(group.members.len());
+    if let Some((status, detail)) = uniform {
+        for &(index, _) in &group.members {
+            member_rows.push(row_of(plans, index, status, detail.clone()));
+        }
+    } else if dry_run {
+        let detail = if group.merge {
+            "merge".to_string()
+        } else if target != group.bundle {
+            format!("rename to {}", target.display())
+        } else if target.exists() {
+            "overwrite".to_string()
+        } else {
+            "new".to_string()
+        };
+        for &(index, _) in &group.members {
+            member_rows.push(row_of(plans, index, FileStatus::Ok, detail.clone()));
+        }
+        written = !group.members.is_empty();
+    } else if !group.members.is_empty() {
+        match bundle::scratch_beside(&target).await {
+            Err(err) => {
+                for &(index, _) in &group.members {
+                    member_rows.push(row_of(plans, index, FileStatus::Failed, err.to_string()));
+                }
+            }
+            Ok(scratch) => {
+                let mut files = Vec::with_capacity(group.members.len());
+                for (position, (index, name)) in group.members.iter().enumerate() {
+                    let member = scratch.path().join(name);
+                    // Nothing is written without a new bundle's base: the other
+                    // members are not converted once it failed, and
+                    // `bundled_members` gives their rows the reason.
+                    if !group.merge
+                        && position > 0
+                        && member_rows
+                            .first()
+                            .is_some_and(|row: &OrganizeRow| row.status != FileStatus::Ok)
+                    {
+                        member_rows.push(row_of(plans, *index, FileStatus::Failed, String::new()));
+                        files.push(member);
+                        continue;
+                    }
+                    let unit = plans[*index].index;
+                    let member_req = match plans[*index].action {
+                        Action::Convert {
+                            op: "ctr.decrypt", ..
+                        } => &decrypt_req,
+                        _ => req,
+                    };
+                    let bundle_path = plans[*index].desired.replace(member.clone());
+                    let converted = execute_unit_retrying(
+                        member_req,
+                        &plans[*index],
+                        stagings,
+                        &units[unit],
+                        &unit_files[unit],
+                        archive_format,
+                        link_mode,
+                        guards,
+                        None,
+                        progress,
+                        file_progress,
+                        cancel,
+                    )
+                    .await;
+                    plans[*index].desired = bundle_path;
+                    let row = match converted {
+                        Ok(row) => row,
+                        Err(err) if is_cancelled_error(&err) || cancel.is_cancelled() => {
+                            return Err(err);
+                        }
+                        Err(err) => {
+                            progress.warn(&err.to_string());
+                            row_of(plans, *index, FileStatus::Failed, plan::error_detail(&err))
+                        }
+                    };
+                    files.push(row.output.clone().unwrap_or(member));
+                    member_rows.push(row);
+                }
+                let bundled = bundle::bundled_members(&mut member_rows, !group.merge);
+                if !bundled.is_empty() {
+                    let joined = bundled
+                        .iter()
+                        .map(|&position| (group.members[position].0, files[position].clone()))
+                        .collect();
+                    // Whatever the write leaves at the target, no later plan
+                    // of this run may overwrite it.
+                    guards.realized(&target);
+                    let outcome = bundle::write(
+                        bundle::contents(group, joined),
+                        &target,
+                        req.options.skip_space_check != Some(true),
+                        file_progress,
+                        cancel,
+                    )
+                    .await;
+                    match outcome {
+                        Ok(()) => written = true,
+                        Err(err) if is_cancelled_error(&err) || cancel.is_cancelled() => {
+                            return Err(err);
+                        }
+                        Err(err) => {
+                            progress.warn(&format!("{}: {err:#}", target.display()));
+                            for &position in &bundled {
+                                let row = &mut member_rows[position];
+                                row.status = FileStatus::Failed;
+                                row.detail = Some(plan::error_detail(&err));
+                                row.output_bytes = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rows: Vec<(usize, OrganizeRow)> = group
+        .members
+        .iter()
+        .map(|&(index, _)| index)
+        .zip(member_rows)
+        .collect();
+    for &index in &group.plans {
+        if let Decision::Skip(reason) = &plans[index].decision {
+            rows.push((
+                index,
+                row_of(plans, index, FileStatus::Skipped, reason.clone()),
+            ));
+        }
+    }
+    for (_, row) in &mut rows {
+        row.output = Some(target.clone());
+    }
+    Ok((rows, written))
 }
 
 /// Executes one planned unit, producing its row. Only cancellation aborts
@@ -967,7 +1403,7 @@ async fn execute_unit(
     staged_member: Option<&ResolvedInput>,
     unit: &DatUnit,
     own_sources: &[PathBuf],
-    zip_format: ZipFormat,
+    archive_format: ArchiveFormat,
     link_mode: Option<LinkMode>,
     guards: &WriteGuards<'_>,
     convert_keep_reason: Option<RefusalCause>,
@@ -1036,10 +1472,18 @@ async fn execute_unit(
     }
 
     let archive = crate::util::is_archive_path(&primary);
+    let cdn_platform = cdn::platform(&plan.action);
     let needs_member =
-        !dry_run || !archive || dry_run_needs_member(plan, guards.policy, desired, guards);
+        !dry_run || !archive || dry_run_needs_member(plan, unit, guards.policy, desired, guards);
     let fallback = if archive && staged_member.is_none() && needs_member {
-        match plan::stage_unit(&primary, cancel).await {
+        // A CDN archive extracts its whole title, never a single member.
+        let staged = match cdn_platform {
+            Some(platform) => cdn::stage_archive(&primary, false, platform, cancel)
+                .await
+                .map(|(staged, _)| Some(staged)),
+            None => plan::stage_unit(&primary, cancel).await,
+        };
+        match staged {
             Ok(resolved) => resolved,
             Err(err) if is_cancelled_error(&err) => return Err(err),
             // The execute loop frees retained stagings and retries.
@@ -1066,7 +1510,9 @@ async fn execute_unit(
     } else {
         None
     };
-    let mut source: &Path = if archive && staged_member.is_none() && fallback.is_none() {
+    let mut source: &Path = if let Some(dir) = cdn::title_dir(unit) {
+        dir
+    } else if archive && staged_member.is_none() && fallback.is_none() && cdn_platform.is_none() {
         plan.member
             .as_ref()
             .expect("staged archive plan without member facts")
@@ -1152,21 +1598,56 @@ async fn execute_unit(
     // Linked sources must be plain files: retained or fallback archive
     // members and patched ROMs live in temp directories. A link also cannot
     // carry a rewritten payload, so a header strip or trim pad places as a
-    // copy too.
+    // copy too, and so does a cue or gdi set, whose sheet is rewritten.
+    // Without 3DS keys, `allow_encrypted` copies an image `no_compress` only
+    // decrypts as it is.
     let demote_reason = if matches!(plan.action, Action::Link) {
         if plan.strip > 0 || plan.pad > 0 {
             Some("copied: link cannot carry a stripped/padded payload")
         } else if plan.member.is_some() || plan.patch.is_some() {
             Some("copied: linked sources must be plain files")
+        } else if cue_set::copied_set(plan, unit).is_some() {
+            Some("copied: link cannot carry a rewritten sheet")
         } else {
             None
         }
+    } else if plan.decrypts_only()
+        && req.options.allow_encrypted == Some(true)
+        && !bundle::has_ctr_keys(req.options.keys.as_deref(), &primary)
+    {
+        Some("copied as it is: no 3DS keys to decrypt it")
     } else {
         None
     };
 
+    // A fallback extraction lives only for this plan: placement may move it
+    // into place instead of copying it. Only unix zip/7z/tar extractions
+    // qualify: they are created with the default file mode, while unrar
+    // applies archive attributes and a Windows temp file keeps the temp
+    // dir's ACL.
+    let consume_source = cfg!(unix)
+        && fallback.is_some()
+        && patched.is_none()
+        && !ext_of(&primary).eq_ignore_ascii_case("rar");
+    let place = |demote_reason| {
+        place::run_place(
+            req,
+            plan,
+            unit,
+            own_sources,
+            source,
+            consume_source,
+            demote_reason,
+            archive_format,
+            link_mode,
+            guards,
+            progress,
+            file_progress,
+            cancel,
+        )
+    };
     match &plan.action {
-        Action::Convert { op, format, .. } => {
+        Action::Convert { op, format, .. } if demote_reason.is_none() => {
             // A dry run mirrors a source this run frees: the desired path
             // still exists, but a real run finds it gone, so the plan is
             // a new output rather than what the child would see on disk.
@@ -1186,7 +1667,7 @@ async fn execute_unit(
                     elapsed_ms: elapsed_ms(unit_started),
                 });
             }
-            run_conversion(
+            let row = run_conversion(
                 req,
                 plan,
                 unit,
@@ -1199,34 +1680,26 @@ async fn execute_unit(
                 file_progress,
                 cancel,
             )
-            .await
+            .await?;
+            // With keys found, a decrypt can still fail (a missing seed or
+            // ticket). Under `allow_encrypted` the image is then copied as it
+            // is, as the compress path compresses it as it is.
+            if plan.decrypts_only()
+                && req.options.allow_encrypted == Some(true)
+                && row.status == FileStatus::Failed
+                && row.verify.is_none()
+            {
+                progress.warn(&format!(
+                    "{}: not decrypted, copying it as it is: {}",
+                    primary.display(),
+                    row.detail.as_deref().unwrap_or("the decrypt failed")
+                ));
+                return place(Some("copied as it is: it could not be decrypted")).await;
+            }
+            Ok(row)
         }
-        Action::Zip | Action::Copy | Action::Link => {
-            // A fallback extraction lives only for this plan: placement may
-            // move it into place instead of copying it. Only unix zip/7z/tar
-            // extractions qualify: they are created with the default file
-            // mode, while unrar applies archive attributes and a Windows
-            // temp file keeps the temp dir's ACL.
-            let consume_source = cfg!(unix)
-                && fallback.is_some()
-                && patched.is_none()
-                && !ext_of(&primary).eq_ignore_ascii_case("rar");
-            place::run_place(
-                req,
-                plan,
-                unit,
-                own_sources,
-                source,
-                consume_source,
-                demote_reason,
-                zip_format,
-                link_mode,
-                guards,
-                progress,
-                file_progress,
-                cancel,
-            )
-            .await
+        Action::Convert { .. } | Action::Zip | Action::Copy | Action::Link => {
+            place(demote_reason).await
         }
     }
 }
@@ -1281,11 +1754,90 @@ async fn run_conversion(
         RefusalCause::Source(_) => "kept: it is another unit's source file",
         RefusalCause::Realized => unreachable!("realized keeps return above"),
     });
-    let child = child_request(req, operation, source, desired, format);
+    // A plan-time encrypted 3DS image is decrypted into scratch and
+    // compressed from there, unless `no_compress` decrypts it straight to
+    // its output. The compress child settles the conflict before it reads
+    // its input, so nothing is decrypted for an output it keeps. Under
+    // overwrite-invalid only the child's verify tells whether it rewrites,
+    // so the image is decrypted for a rewrite it may skip.
+    let decrypting = operation == "ctr.decrypt" && !plan.decrypts_only();
+    let scratch = if decrypting
+        && !dry_run
+        && convert_keep_reason.is_none()
+        && (!desired.exists()
+            || matches!(
+                conflict_policy(req)?,
+                ConflictPolicy::Overwrite
+                    | ConflictPolicy::Rename
+                    | ConflictPolicy::OverwriteInvalid
+            )) {
+        match decrypt_to_scratch(req, source, desired, &primary, file_progress, cancel).await {
+            Ok(scratch) => Some(scratch),
+            Err(err) if is_cancelled_error(&err) => return Err(err),
+            // Without 3DS keys the compress child decides as it always did:
+            // it refuses the encrypted file, or compresses it as it is under
+            // `allow_encrypted`.
+            Err(err) if lacks_ctr_keys(&err) => None,
+            Err(err) if req.options.allow_encrypted == Some(true) => {
+                progress.warn(&format!(
+                    "{}: not decrypted, compressing it as it is: {}",
+                    primary.display(),
+                    plan::error_detail(&err)
+                ));
+                None
+            }
+            Err(err) => {
+                return Ok(failed_row(
+                    &primary,
+                    console,
+                    operation.to_string(),
+                    plan::error_detail(&err),
+                    input_bytes,
+                    unit_started,
+                    dry_run,
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let source = scratch
+        .as_ref()
+        .map_or(source, |(_, decrypted)| decrypted.as_path());
+    let child_op = if decrypting {
+        "ctr.compress"
+    } else {
+        operation
+    };
+    let cdn_platform = cdn::op_platform(operation);
+    let ctr_cdn = cdn_platform == Some(cdn::Platform::Ctr);
+    // `ctr.cdn_to_cia` derives the `.zcia` from the `.cia` it is given.
+    let output = if ctr_cdn {
+        desired.with_extension("cia")
+    } else {
+        desired.clone()
+    };
+    let mut child = child_request(req, child_op, source, &output, format);
+    // The source may be a staged member or a patched temp copy: keys and
+    // seeds sit beside the unit itself.
+    child.ctx.key_basis = Some(primary.clone());
+    child.ctx.cdn_title_folder = ctr_cdn;
     let dispatched = match apply_config_defaults(child) {
         Ok(mut child) => {
             child.options.report = None;
             child.options.recursive = None;
+            if cdn_platform.is_some() {
+                child.options.cleanup = Some(false);
+            }
+            if ctr_cdn {
+                // Under `no_decrypt` the title stays an encrypted `.cia`, and
+                // under `no_compress` a decrypted one. Compressing without
+                // decrypting is refused, so `no_decrypt` also skips it.
+                let decrypt = req.options.no_decrypt != Some(true);
+                child.options.compress = Some(decrypt && req.options.no_compress != Some(true));
+                child.options.decrypt = Some(decrypt);
+                child.options.ensure_ticket_exists = Some(true);
+            }
             // A guarded conversion keeps the existing output instead of
             // failing: the child skips, and the row says why.
             if convert_keep_reason.is_some() {
@@ -1374,6 +1926,63 @@ async fn run_conversion(
             dry_run,
         )),
     }
+}
+
+/// Decrypts `source` through a `ctr.decrypt` child into a private scratch
+/// directory beside `desired` (same volume, so the compress child reads it
+/// without a cross-device copy), returned with the decrypted file. Dropping
+/// the directory removes it.
+async fn decrypt_to_scratch(
+    req: &RunRequest,
+    source: &Path,
+    desired: &Path,
+    primary: &Path,
+    progress: &dyn ProgressReporter,
+    cancel: &CancelToken,
+) -> Result<(tempfile::TempDir, PathBuf)> {
+    // The compress child reads the format from the extension, so the
+    // decrypted copy keeps the source's name.
+    let name = source
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("{} names no file", source.display()))?;
+    // The folders made for the scratch go again when the decrypt fails, so
+    // a unit refused for want of keys leaves no empty folder behind.
+    let parent = desired.parent().unwrap_or_else(|| Path::new("."));
+    let made = parent.ancestors().take_while(|dir| !dir.exists()).last();
+    tokio::fs::create_dir_all(parent).await?;
+    let scratch = crate::nintendo::ctr::private_temp_dir(desired)?;
+    let decrypted = scratch.path().join(name);
+    let mut child =
+        apply_config_defaults(child_request(req, "ctr.decrypt", source, &decrypted, None))?;
+    child.ctx.key_basis = Some(primary.to_path_buf());
+    child.options.report = None;
+    child.options.recursive = None;
+    child.options.verify_after = None;
+    if let Err(err) = run_single_request(child, progress, cancel.clone()).await {
+        drop(scratch);
+        if let Some(made) = made {
+            for dir in parent.ancestors() {
+                if tokio::fs::remove_dir(dir).await.is_err() || dir == made {
+                    break;
+                }
+            }
+        }
+        return Err(err);
+    }
+    Ok((scratch, decrypted))
+}
+
+/// True when `err` failed for want of 3DS keys: none are embedded and no
+/// key file supplied them.
+fn lacks_ctr_keys(err: &anyhow::Error) -> bool {
+    use crate::nintendo::ctr::error::NintendoCTRError;
+    err.chain().any(|cause| {
+        cause.is::<crate::util::embedded_keys::NoEmbeddedKeys>()
+            || matches!(
+                cause.downcast_ref::<NintendoCTRError>(),
+                Some(NintendoCTRError::NoEmbeddedKeys(_))
+            )
+    })
 }
 
 /// Folds a dispatched child conversion response into the row's outcome
@@ -1488,19 +2097,28 @@ fn keep_satisfied(row: &OrganizeRow, action: &Action) -> bool {
 /// source removal failed survives. The exception is a verify-failed row:
 /// its output is invalid, so only the desired path is kept when it differs
 /// from the written output (an `on_conflict rename` slot from an earlier
-/// run), and the invalid write itself stays swept as stale.
-fn clean_keep_set(plans: &[UnitPlan], rows: &[OrganizeRow]) -> BTreeSet<PathBuf> {
+/// run), and the invalid write itself stays swept as stale. A copied set's
+/// tracks share its sheet's fate.
+fn clean_keep_set(
+    plans: &[UnitPlan],
+    rows: &[OrganizeRow],
+    units: &[DatUnit],
+) -> BTreeSet<PathBuf> {
     let mut keep = BTreeSet::new();
     for (plan, row) in plans.iter().zip(rows) {
+        let mut keep_output = |output: &Path| {
+            keep.extend(cue_set::track_outputs(plan, &units[plan.index], output));
+            keep.insert(output.to_path_buf());
+        };
         let verify_failed = row.verify == Some(VerifyVerdict::Failed);
         if matches!(plan.decision, Decision::Keep)
             && let Some(desired) = &plan.desired
             && !(verify_failed && row.output.as_ref() == Some(desired))
         {
-            keep.insert(desired.clone());
+            keep_output(desired);
         }
         if !verify_failed && let Some(output) = &row.output {
-            keep.insert(output.clone());
+            keep_output(output);
         }
     }
     keep
@@ -1707,7 +2325,7 @@ fn single_link_identity(path: &Path) -> Option<FileIdentity> {
 
 /// Syncs outputs before sources are removed. Unsupported sync operations
 /// keep the previous behavior; file writeback errors must keep the sources.
-fn sync_outputs(outputs: &[PathBuf]) -> std::io::Result<()> {
+pub(super) fn sync_outputs(outputs: &[PathBuf]) -> std::io::Result<()> {
     for output in outputs {
         if !std::fs::metadata(output).is_ok_and(|meta| meta.is_file()) {
             continue;
@@ -1792,7 +2410,7 @@ fn sync_file_data(file: &std::fs::File) -> std::io::Result<()> {
 /// and symlinked directories) with the file name re-joined. The entry's own
 /// final symlink is never followed, so a link is judged by where it sits.
 /// A bare relative name has the empty parent, which is the current directory.
-fn entry_location(path: &Path) -> PathBuf {
+pub(super) fn entry_location(path: &Path) -> PathBuf {
     let parent = path.parent().map(|parent| {
         if parent.as_os_str().is_empty() {
             Path::new(".")
@@ -1858,7 +2476,7 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
 /// prefix really lives. A folded tail can land on an existing symlink
 /// (`missing/../link/out`), so the step repeats on its own result until
 /// the path stops changing (bounded, so a link cycle cannot spin).
-fn real_layout(path: &Path) -> PathBuf {
+pub(super) fn real_layout(path: &Path) -> PathBuf {
     let mut current = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     for _ in 0..40 {
         let next = resolve_deepest_prefix(&current);
@@ -1916,7 +2534,7 @@ pub(super) fn location_under_root(path: &Path, root: &Path) -> bool {
     )
 }
 
-fn restore_source(source: &Path, temporary: &Path) -> std::io::Result<()> {
+pub(super) fn restore_source(source: &Path, temporary: &Path) -> std::io::Result<()> {
     let outcome = match std::fs::symlink_metadata(source) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             std::fs::rename(temporary, source)
@@ -2008,7 +2626,7 @@ async fn remove_source(
 /// the emptied-dir pruning), and the notes. An already-missing file counts
 /// as removed. Bins go before the cue; the first failed bin stops the
 /// remaining removals and keeps the cue for recovery.
-async fn remove_sources(
+pub(super) async fn remove_sources(
     unit: &DatUnit,
     own_sources: &[PathBuf],
     outputs: &[PathBuf],
@@ -2234,7 +2852,7 @@ fn source_claim_counts(units: &[DatUnit]) -> HashMap<FileIdentity, usize> {
 /// not place, or it could not be inspected. `None` when the source holds
 /// exactly one entry and is safe to remove. The listing runs on the
 /// blocking pool: a 7z or rar header parse never stalls the runtime.
-async fn archive_member_note(unit: &DatUnit) -> Option<String> {
+async fn archive_member_note(unit: &DatUnit, cdn_title: bool) -> Option<String> {
     let DatUnit::File(path) = unit else {
         return None;
     };
@@ -2243,6 +2861,19 @@ async fn archive_member_note(unit: &DatUnit) -> Option<String> {
     }
     let display = path.display().to_string();
     let path = path.clone();
+    // A CDN archive holds several entries by nature: it goes only when its
+    // title claimed every one of them.
+    if cdn_title {
+        let claimed = tokio::task::spawn_blocking(move || cdn::claims_every_entry(&path)).await;
+        return match claimed {
+            Ok(Ok(true)) => None,
+            Ok(Ok(false)) => Some(format!(
+                "source kept: {display} holds entries outside its CDN title"
+            )),
+            Ok(Err(err)) => Some(format!("source kept: could not inspect {display}: {err}")),
+            Err(err) => Some(format!("source kept: could not inspect {display}: {err}")),
+        };
+    }
     let listed =
         tokio::task::spawn_blocking(move || crate::util::archive::entry_count(&path)).await;
     match listed {
@@ -2348,7 +2979,7 @@ fn split_continuations(units: &[DatUnit]) -> HashSet<PathBuf> {
 /// Every file a unit occupies: the file itself (a split WUD's first part
 /// owns every continuation part of its set, in their on-disk spelling), or
 /// the cue and all bins of a set.
-fn unit_source_files(unit: &DatUnit) -> Vec<PathBuf> {
+pub(super) fn unit_source_files(unit: &DatUnit) -> Vec<PathBuf> {
     match unit {
         DatUnit::File(path) => {
             // Only a `.wud` first part owns the continuations, for release
@@ -2387,8 +3018,24 @@ fn child_request(
             config: req.options.config.clone(),
             preset: req.options.preset.clone(),
             on_conflict: req.options.on_conflict.clone(),
-            keys: req.options.keys.clone(),
-            allow_encrypted: req.options.allow_encrypted,
+            // Organize takes `prod.keys` and any console's key file in
+            // `--keys`; a child gets it only when it holds keys for that
+            // child, and searches for its keys past it otherwise.
+            keys: if operation.starts_with("nx.") {
+                crate::nintendo::nx::switch_keys(req.options.keys.as_deref())
+            } else {
+                crate::keys::console::keys_for(req.options.keys.as_deref(), console_of(operation))
+            }
+            .map(Path::to_path_buf),
+            key: req.options.key.clone(),
+            seeddb: req.options.seeddb.clone(),
+            // Under `no_decrypt` an encrypted 3DS image is compressed as it is.
+            allow_encrypted: if operation == "ctr.compress" && req.options.no_decrypt == Some(true)
+            {
+                Some(true)
+            } else {
+                req.options.allow_encrypted
+            },
             skip_space_check: req.options.skip_space_check,
             verify_after: req.options.verify_after,
             format: format.map(str::to_string),
@@ -2541,10 +3188,20 @@ impl WriteGuards<'_> {
     /// this run's earlier output, another scanned unit's source file, or
     /// an existing file whose own location is under the input root.
     fn would_refuse_cause(&self, plan: &UnitPlan, own_sources: &[PathBuf]) -> Option<RefusalCause> {
+        self.would_refuse_at(plan, plan.desired.as_ref()?, own_sources)
+    }
+
+    /// [`Self::would_refuse_cause`] for a write to `desired`, one of the
+    /// plan's outputs.
+    fn would_refuse_at(
+        &self,
+        plan: &UnitPlan,
+        desired: &Path,
+        own_sources: &[PathBuf],
+    ) -> Option<RefusalCause> {
         if !matches!(plan.decision, Decision::Keep) {
             return None;
         }
-        let desired = plan.desired.as_ref()?;
         if own_sources.iter().any(|path| same_location(path, desired)) {
             return None;
         }
@@ -2640,14 +3297,33 @@ impl WriteGuards<'_> {
         started: Instant,
         dry_run: bool,
     ) -> Option<OrganizeRow> {
+        self.refuse_at(
+            plan,
+            plan.desired.as_ref()?,
+            own_sources,
+            input_bytes,
+            started,
+            dry_run,
+        )
+    }
+
+    /// [`Self::refuse`] for a write to `desired`, one of the plan's outputs.
+    fn refuse_at(
+        &self,
+        plan: &UnitPlan,
+        desired: &Path,
+        own_sources: &[PathBuf],
+        input_bytes: u64,
+        started: Instant,
+        dry_run: bool,
+    ) -> Option<OrganizeRow> {
         if !matches!(
             self.policy,
             ConflictPolicy::Overwrite | ConflictPolicy::OverwriteInvalid
         ) {
             return None;
         }
-        let cause = self.would_refuse_cause(plan, own_sources)?;
-        let desired = plan.desired.as_ref()?;
+        let cause = self.would_refuse_at(plan, desired, own_sources)?;
         Some(self.refusal(
             plan,
             Self::refusal_detail(&cause, desired),
@@ -3129,6 +3805,7 @@ mod tests {
     use crate::runner::models::{
         ComparisonData, ProgressEvent, RunComparisonData, VerifyReport, VerifyVerdict,
     };
+    use crate::util::ZipFormat;
 
     /// A [`ProgressReporter`] capturing streamed organize rows:
     /// [`RecordingProgress`] drops `row` events, so capture them here. A
@@ -3184,6 +3861,137 @@ mod tests {
         data
     }
 
+    #[test]
+    fn child_request_gives_each_child_only_keys_it_can_use() {
+        let dir = TempDir::new().unwrap();
+        let console = dir.path().join("aes_keys.txt");
+        std::fs::write(&console, ":AES\nslot0x2CKeyX = 00\n").unwrap();
+        let prod = dir.path().join("prod.keys");
+        std::fs::write(&prod, "header_key = 0000\n").unwrap();
+        let (input, output) = (dir.path().join("game.nsp"), dir.path().join("game.nsz"));
+        let mut req = organize_request(&input, None, false);
+        req.options.keys = Some(console.clone());
+        req.options.key = Some(dir.path().join("ps3_disc.keys"));
+        req.options.seeddb = Some(dir.path().join("seeddb.bin"));
+
+        let nx = child_request(&req, "nx.compress", &input, &output, None);
+        assert_eq!(nx.options.keys, None);
+        assert_eq!(nx.options.key, req.options.key);
+        assert_eq!(nx.options.seeddb, req.options.seeddb);
+        let ctr = child_request(&req, "ctr.compress", &input, &output, None);
+        assert_eq!(ctr.options.keys, Some(console));
+        let chd = child_request(&req, "chd.compress", &input, &output, None);
+        assert_eq!(chd.options.keys, None);
+        req.options.keys = Some(prod.clone());
+        let nx = child_request(&req, "nx.compress", &input, &output, None);
+        assert_eq!(nx.options.keys, Some(prod));
+        let ctr = child_request(&req, "ctr.compress", &input, &output, None);
+        assert_eq!(ctr.options.keys, None);
+    }
+
+    /// Under `no_decrypt` a `ctr.compress` child compresses an encrypted
+    /// image as it is; otherwise every child gets the user's
+    /// `allow_encrypted`.
+    #[test]
+    fn a_ctr_compress_child_allows_encrypted_input_under_no_decrypt() {
+        let (input, output) = (Path::new("game.cia"), Path::new("game.zcia"));
+        let allow_encrypted = |req: &RunRequest, operation| {
+            child_request(req, operation, input, output, None)
+                .options
+                .allow_encrypted
+        };
+        for allow in [None, Some(false), Some(true)] {
+            let mut req = organize_request(Path::new("lib"), None, false);
+            req.options.allow_encrypted = allow;
+            assert_eq!(allow_encrypted(&req, "ctr.compress"), allow);
+            req.options.no_decrypt = Some(true);
+            assert_eq!(allow_encrypted(&req, "ctr.compress"), Some(true));
+            assert_eq!(allow_encrypted(&req, "nx.compress"), allow);
+        }
+    }
+
+    /// Bundles need decrypted, compressed members: `bundle` with
+    /// `no_decrypt` or `no_compress` is rejected up front, whether `bundle`
+    /// comes from the request or from the config file.
+    #[tokio::test]
+    async fn bundle_is_rejected_with_no_decrypt_or_no_compress() {
+        let lib = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        let config = lib.path().join("converto.toml");
+        std::fs::write(&config, "[organize]\nbundle = true\n").unwrap();
+
+        let set_no_decrypt = |options: &mut RunOptions| options.no_decrypt = Some(true);
+        let set_no_compress = |options: &mut RunOptions| options.no_compress = Some(true);
+        for (set, name) in [
+            (&set_no_decrypt as &dyn Fn(&mut RunOptions), "--no-decrypt"),
+            (&set_no_compress, "--no-compress"),
+        ] {
+            let mut flag = organize_request(lib.path(), Some(out.path()), false);
+            flag.options.bundle = Some(true);
+            let mut from_config = organize_request(lib.path(), Some(out.path()), false);
+            from_config.config = Some(config.clone());
+            for mut req in [flag, from_config] {
+                set(&mut req.options);
+                let err = crate::runner::run_request(
+                    req,
+                    &RecordingProgress::default(),
+                    CancelToken::new(),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+                assert!(err.contains("--bundle") && err.contains(name), "{err}");
+            }
+        }
+    }
+
+    /// A child converts a staged archive member, but finds its disc key
+    /// beside the archive.
+    #[tokio::test]
+    async fn a_child_finds_the_disc_key_beside_its_archive() {
+        use crate::sony::ps3::crypto::encrypt_sector;
+        use crate::sony::ps3::fs::tests::{EBOOT_LBA, LIC_LBA, build_ps3_game_iso};
+        const KEY: [u8; 16] = [0x3A; 16];
+        const SECTOR: usize = 2048;
+        // Zeroed past the magic, the encrypted files decrypt to plaintext
+        // the key probe tells from ciphertext.
+        let mut plain = build_ps3_game_iso(None);
+        let encrypted_files = LIC_LBA as usize * SECTOR..(EBOOT_LBA as usize + 1) * SECTOR;
+        for sector in plain[encrypted_files.clone()].chunks_mut(SECTOR) {
+            sector[8..].fill(0);
+        }
+        let mut image = plain.clone();
+        for (lba, sector) in (LIC_LBA..).zip(image[encrypted_files].chunks_mut(SECTOR)) {
+            encrypt_sector(&KEY, lba, sector);
+        }
+        let lib = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        let mut zip =
+            zip::ZipWriter::new(std::fs::File::create(lib.path().join("Game.zip")).unwrap());
+        let opts: zip::write::SimpleFileOptions =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("Game.iso", opts).unwrap();
+        zip.write_all(&image).unwrap();
+        zip.finish().unwrap();
+        std::fs::write(lib.path().join("Game.dkey"), hex::encode(KEY)).unwrap();
+
+        let response = organize(
+            organize_request(lib.path(), Some(out.path()), false),
+            &RecordingProgress::default(),
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
+        let Some(RunData::Organize(data)) = response.data else {
+            panic!("expected organize data");
+        };
+        let row = row_for(&data, "Game.zip");
+        assert_eq!(row.status, FileStatus::Ok, "{:?}", row.detail);
+        assert_eq!(row.action, "ps3.decrypt");
+        let output = row.output.as_ref().unwrap();
+        assert!(std::fs::read(output).unwrap() == plain);
+    }
+
     fn organize_request(input: &Path, output_dir: Option<&Path>, dry_run: bool) -> RunRequest {
         RunRequest {
             schema: None,
@@ -3210,6 +4018,42 @@ mod tests {
                     .is_some_and(|n| n.to_string_lossy() == name)
             })
             .unwrap_or_else(|| panic!("no row for {name}"))
+    }
+
+    /// A placement claims its output the way a conversion does, so it never
+    /// replaces the only copy of a source a `delete_source` run deleted,
+    /// and its dry run reports the same refusal.
+    #[tokio::test]
+    async fn a_placement_never_replaces_the_only_copy_of_a_deleted_source() {
+        let lib = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        std::fs::write(lib.path().join("Test Game.gba"), gba_bytes()).unwrap();
+        let placed = out.path().join("Game Boy Advance/Test Game.zip");
+        std::fs::create_dir_all(placed.parent().unwrap()).unwrap();
+        std::fs::write(&placed, b"only copy").unwrap();
+        crate::runner::release::claim_output(&out.path().join("Deleted.gba"), &placed, true)
+            .unwrap()
+            .commit();
+
+        for dry_run in [true, false] {
+            let mut req = organize_request(lib.path(), Some(out.path()), dry_run);
+            req.options.on_conflict = Some("overwrite".to_string());
+            let response = organize(req, &RecordingProgress::default(), CancelToken::new())
+                .await
+                .unwrap();
+            let Some(RunData::Organize(data)) = response.data else {
+                panic!("expected organize data");
+            };
+            let row = row_for(&data, "Test Game.gba");
+            assert_eq!(row.status, FileStatus::Failed, "{row:?}");
+            assert!(
+                row.detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("is the only copy of")),
+                "{row:?}"
+            );
+            assert_eq!(std::fs::read(&placed).unwrap(), b"only copy");
+        }
     }
 
     #[tokio::test]
@@ -3549,7 +4393,7 @@ mod tests {
         let out = TempDir::new().unwrap();
         let zip_path = lib.path().join("manuals.zip");
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("readme.txt", opts).unwrap();
         zip.finish().unwrap();
@@ -3666,6 +4510,71 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "Test Game.gba");
         assert_eq!(entries[0].size, bytes.len() as u64);
+    }
+
+    /// An unknown `archive_format`, or a bad `zip_format` next to a non-zip
+    /// archive format, is an invalid argument raised before anything is
+    /// scanned or written.
+    #[tokio::test]
+    async fn invalid_archive_format_is_rejected_before_scanning() {
+        let lib = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        std::fs::write(lib.path().join("Test Game.gba"), gba_bytes()).unwrap();
+
+        for (archive_format, zip_format) in [("rar", None), ("7z", Some("bogus"))] {
+            let mut req = organize_request(lib.path(), Some(out.path()), false);
+            req.options.archive_format = Some(archive_format.to_string());
+            req.options.zip_format = zip_format.map(str::to_string);
+            let err = organize(req, &RecordingProgress::default(), CancelToken::new())
+                .await
+                .unwrap_err();
+            assert!(
+                err.downcast_ref::<crate::runner::InvalidArgument>()
+                    .is_some(),
+                "{err:#}"
+            );
+            assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+        }
+    }
+
+    /// The disc token of a tar.gz output is read from the name without
+    /// both archive suffixes, so the set's folder is the bare game title.
+    #[tokio::test]
+    async fn multi_disc_dirs_group_tar_gz_outputs_by_title() {
+        let lib = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        for disc in 1..=2u8 {
+            let mut bytes = gba_bytes();
+            bytes[0xC0 - 1] = disc;
+            std::fs::write(
+                lib.path().join(format!("Grouped Game (Disc {disc}).gba")),
+                bytes,
+            )
+            .unwrap();
+        }
+
+        let mut req = organize_request(lib.path(), Some(out.path()), false);
+        req.options.archive_format = Some("tar.gz".to_string());
+        req.options.multi_disc_dirs = Some(true);
+        let response = organize(req, &RecordingProgress::default(), CancelToken::new())
+            .await
+            .unwrap();
+        let Some(RunData::Organize(data)) = response.data else {
+            panic!("expected organize data");
+        };
+        assert_eq!(data.ok, 2, "{:?}", data.rows);
+        for disc in 1..=2 {
+            let row = row_for(&data, &format!("Grouped Game (Disc {disc}).gba"));
+            let output = row.output.clone().unwrap();
+            assert_eq!(
+                output.parent().and_then(Path::file_name),
+                Some(std::ffi::OsStr::new("Grouped Game"))
+            );
+            assert_eq!(
+                output.file_name().and_then(|name| name.to_str()),
+                Some(format!("Grouped Game (Disc {disc}).tar.gz").as_str())
+            );
+        }
     }
 
     /// Playlists are planned even in dry runs, without writing, so their
@@ -3948,7 +4857,7 @@ mod tests {
         let out = TempDir::new().unwrap();
         let zip_path = lib.path().join("Cube Game.zip");
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("Cube Game.rvz", opts).unwrap();
         zip.write_all(&gcm_bytes()).unwrap();
@@ -4301,7 +5210,7 @@ mod tests {
             let zip_path = lib.path().join(dir).join("Game.zip");
             std::fs::create_dir_all(zip_path.parent().unwrap()).unwrap();
             let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
-            let opts: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+            let opts: zip::write::SimpleFileOptions = zip::write::FileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored);
             zip.start_file("Game.gba", opts).unwrap();
             zip.write_all(&gba).unwrap();
@@ -4364,7 +5273,7 @@ mod tests {
             let zip_path = lib.path().join(dir).join("Game.zip");
             std::fs::create_dir_all(zip_path.parent().unwrap()).unwrap();
             let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
-            let opts: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+            let opts: zip::write::SimpleFileOptions = zip::write::FileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored);
             zip.start_file("Game.gba", opts).unwrap();
             zip.write_all(&gba_bytes()).unwrap();
@@ -4411,7 +5320,7 @@ mod tests {
             let zip_path = lib.path().join(dir).join("Game.zip");
             std::fs::create_dir_all(zip_path.parent().unwrap()).unwrap();
             let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
-            let opts: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+            let opts: zip::write::SimpleFileOptions = zip::write::FileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored);
             zip.start_file("Game.gba", opts).unwrap();
             zip.write_all(&gba_bytes()).unwrap();
@@ -4474,7 +5383,7 @@ mod tests {
         let make_zip = |path: &Path, member: &str, bytes: &[u8]| {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
-            let opts: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+            let opts: zip::write::SimpleFileOptions = zip::write::FileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored);
             zip.start_file(member, opts).unwrap();
             zip.write_all(bytes).unwrap();
@@ -4712,14 +5621,16 @@ mod tests {
         };
         // A failed row whose source removal failed keeps its output.
         let plans = vec![plan("/out/Game.zip")];
-        let keep = clean_keep_set(&plans, &[row("/out/Game.zip", None, None)]);
+        let units = [DatUnit::File(PathBuf::from("src"))];
+        let keep = clean_keep_set(&plans, &[row("/out/Game.zip", None, None)], &units);
         assert!(keep.contains(Path::new("/out/Game.zip")));
         // A verify-failed row whose output sits at the desired path sweeps
         // the path as stale.
         assert!(
             clean_keep_set(
                 &plans,
-                &[row("/out/Game.zip", Some(VerifyVerdict::Failed), None)]
+                &[row("/out/Game.zip", Some(VerifyVerdict::Failed), None)],
+                &units
             )
             .is_empty()
         );
@@ -4729,6 +5640,7 @@ mod tests {
         let keep = clean_keep_set(
             &plans,
             &[row("/out/Game (1).zip", Some(VerifyVerdict::Failed), None)],
+            &units,
         );
         assert!(keep.contains(Path::new("/out/Game.zip")));
         assert!(!keep.contains(Path::new("/out/Game (1).zip")));
@@ -4742,6 +5654,7 @@ mod tests {
                 None,
                 Some("verify failed: crc mismatch"),
             )],
+            &units,
         );
         assert!(keep.contains(Path::new("/out/Game.zip")));
         // ...and a verify that could not run is a transient error, not a
@@ -4749,6 +5662,7 @@ mod tests {
         let keep = clean_keep_set(
             &plans,
             &[row("/out/Game.zip", Some(VerifyVerdict::Unverified), None)],
+            &units,
         );
         assert!(keep.contains(Path::new("/out/Game.zip")));
     }
@@ -5373,7 +6287,7 @@ mod tests {
             None,
             &unit,
             &unit_source_files(&unit),
-            ZipFormat::TorrentZip,
+            ArchiveFormat::Zip(ZipFormat::TorrentZip),
             Some(LinkMode::Hard),
             &WriteGuards::never(out.path().to_path_buf()),
             None,
@@ -6219,7 +7133,7 @@ mod tests {
         std::fs::create_dir_all(&gba_dir).unwrap();
         let zip_path = gba_dir.join("foo.zip");
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("foo.gba", opts).unwrap();
         zip.write_all(&gba_bytes()).unwrap();
@@ -6407,7 +7321,7 @@ mod tests {
         let mut zip = zip::ZipWriter::new(
             std::fs::File::create(lib.path().join("b").join("Game.zip")).unwrap(),
         );
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("Game.gba", opts).unwrap();
         zip.write_all(&gba_bytes()).unwrap();
@@ -6592,7 +7506,7 @@ mod tests {
         let mut other = gba_bytes();
         other[0xA0..0xA8].copy_from_slice(b"OTHERGAM");
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("Other.gba", opts).unwrap();
         zip.write_all(&other).unwrap();
@@ -6640,15 +7554,15 @@ mod tests {
         let out = TempDir::new().unwrap();
         let zip_path = lib.path().join("Pack.zip");
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("Aaa.gba", opts).unwrap();
         zip.write_all(&gba_bytes()).unwrap();
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("Zzz.gba", opts).unwrap();
         zip.write_all(&gba_bytes()).unwrap();
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("readme.txt", opts).unwrap();
         zip.write_all(b"sidecar").unwrap();
@@ -6942,11 +7856,11 @@ mod tests {
         let lib = TempDir::new().unwrap();
         let zip_path = lib.path().join("Pack.zip");
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("Pack.gba", opts).unwrap();
         zip.write_all(&gba_bytes()).unwrap();
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("save.sav", opts).unwrap();
         zip.write_all(b"sav bytes").unwrap();
@@ -7136,7 +8050,7 @@ mod tests {
             None,
             &DatUnit::File(link.clone()),
             &unit_source_files(&DatUnit::File(link.clone())),
-            ZipFormat::TorrentZip,
+            ArchiveFormat::Zip(ZipFormat::TorrentZip),
             Some(place::LinkMode::Hard),
             &WriteGuards::never(out.path().to_path_buf()),
             None,
@@ -7281,7 +8195,7 @@ mod tests {
         let archive = move_lib.join("Game Boy Advance").join("Test Game.zip");
         std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
-        let options: zip::write::FileOptions<'_, ()> =
+        let options: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("Test Game.gba", options).unwrap();
         zip.write_all(&gba_bytes()).unwrap();
@@ -7397,7 +8311,7 @@ mod tests {
         let out = TempDir::new().unwrap();
         let nested = lib.path().join("Saves.zip");
         let mut inner = zip::ZipWriter::new(std::fs::File::create(&nested).unwrap());
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         inner.start_file("save.sav", opts).unwrap();
         inner.write_all(b"save").unwrap();
@@ -7405,11 +8319,11 @@ mod tests {
 
         let pack = lib.path().join("Game.zip");
         let mut outer = zip::ZipWriter::new(std::fs::File::create(&pack).unwrap());
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         outer.start_file("Game.gba", opts).unwrap();
         outer.write_all(&gba_bytes()).unwrap();
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         outer.start_file("Saves.zip", opts).unwrap();
         outer
@@ -7600,11 +8514,11 @@ mod tests {
         let out = TempDir::new().unwrap();
         let pack = lib.path().join("Pack.zip");
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&pack).unwrap());
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("Game.gba", opts).unwrap();
         zip.write_all(&gba_bytes()).unwrap();
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("notes.txt", opts).unwrap();
         zip.write_all(b"sidecar").unwrap();
@@ -8020,7 +8934,7 @@ mod tests {
             None,
             &DatUnit::File(source.clone()),
             &unit_source_files(&DatUnit::File(source.clone())),
-            ZipFormat::TorrentZip,
+            ArchiveFormat::Zip(ZipFormat::TorrentZip),
             None,
             &guards,
             None,
@@ -8091,7 +9005,7 @@ mod tests {
             None,
             &DatUnit::File(source.clone()),
             &unit_source_files(&DatUnit::File(source.clone())),
-            ZipFormat::TorrentZip,
+            ArchiveFormat::Zip(ZipFormat::TorrentZip),
             None,
             &guards,
             None,
@@ -8843,7 +9757,7 @@ mod tests {
                 None,
                 &DatUnit::File(lib.path().join("Game.gcm")),
                 &unit_source_files(&DatUnit::File(lib.path().join("Game.gcm"))),
-                ZipFormat::TorrentZip,
+                ArchiveFormat::Zip(ZipFormat::TorrentZip),
                 None,
                 &WriteGuards::never(out.path().to_path_buf()),
                 Some(RefusalCause::Realized),
@@ -8984,6 +9898,62 @@ mod tests {
         );
         for name in ["game_part1.wud", "game_part2.wud", "game_part3.wud"] {
             assert!(lib.path().join(name).exists(), "{name} must survive");
+        }
+    }
+
+    /// Under `no_decrypt` or `no_compress` a lone `.wud` is copied, but a
+    /// split set is skipped with a reason, its other parts with it: copying
+    /// it would place only its first part, so `--move` keeps every part.
+    #[tokio::test]
+    async fn no_decrypt_or_no_compress_copies_a_wud_and_skips_a_split_set() {
+        let set_no_decrypt = |options: &mut RunOptions| options.no_decrypt = Some(true);
+        let set_no_compress = |options: &mut RunOptions| options.no_compress = Some(true);
+        for set_flag in [
+            &set_no_decrypt as &dyn Fn(&mut RunOptions),
+            &set_no_compress,
+        ] {
+            let lib = TempDir::new().unwrap();
+            let out = TempDir::new().unwrap();
+            let parts = ["game_part1.wud", "game_part2.wud", "game_part3.wud"];
+            for name in parts {
+                std::fs::write(lib.path().join(name), b"part").unwrap();
+            }
+            std::fs::write(lib.path().join("Lone.wud"), b"disc").unwrap();
+            let mut req = organize_request(lib.path(), Some(out.path()), false);
+            req.options.move_source = Some(true);
+            set_flag(&mut req.options);
+            let response = organize(req, &RecordingProgress::default(), CancelToken::new())
+                .await
+                .unwrap();
+            let Some(RunData::Organize(data)) = response.data else {
+                panic!("expected organize data");
+            };
+
+            let set = row_for(&data, "game_part1.wud");
+            assert_eq!(set.status, FileStatus::Skipped, "{set:?}");
+            assert!(
+                set.detail.as_deref().is_some_and(|d| d.contains("split")),
+                "{set:?}"
+            );
+            for name in &parts[1..] {
+                let part = row_for(&data, name);
+                assert_eq!(
+                    part.detail.as_deref(),
+                    Some("skipped with game_part1.wud"),
+                    "{part:?}"
+                );
+            }
+            for name in parts {
+                assert!(lib.path().join(name).exists(), "{name} must survive");
+            }
+            let lone = row_for(&data, "Lone.wud");
+            assert_eq!(lone.status, FileStatus::Ok, "{lone:?}");
+            let wiiu = crate::info::console_label(crate::info::DetectedConsole::Wup).unwrap();
+            assert_eq!(
+                std::fs::read(out.path().join(wiiu).join("Lone.wud")).unwrap(),
+                b"disc"
+            );
+            assert!(!lib.path().join("Lone.wud").exists());
         }
     }
 
@@ -9141,11 +10111,11 @@ mod tests {
         std::fs::write(lib.path().join("Game.gba"), gba_bytes()).unwrap();
         let mut zip =
             zip::ZipWriter::new(std::fs::File::create(lib.path().join("Pack.zip")).unwrap());
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("Other.gba", opts).unwrap();
         zip.write_all(&gba_bytes()).unwrap();
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("notes.txt", opts).unwrap();
         zip.write_all(b"sidecar").unwrap();
@@ -9200,7 +10170,7 @@ mod tests {
             std::fs::create_dir_all(&console).unwrap();
             let mut zip =
                 zip::ZipWriter::new(std::fs::File::create(console.join("Game.zip")).unwrap());
-            let opts: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default()
+            let opts: zip::write::SimpleFileOptions = zip::write::FileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored);
             zip.start_file("Other.gba", opts).unwrap();
             zip.write_all(&gba_bytes()).unwrap();
@@ -9299,7 +10269,7 @@ mod tests {
                 None,
                 &unit,
                 &unit_source_files(&unit),
-                ZipFormat::TorrentZip,
+                ArchiveFormat::Zip(ZipFormat::TorrentZip),
                 None,
                 &guards,
                 None,
@@ -9369,4 +10339,204 @@ mod tests {
             );
         }
     }
+
+    /// An encrypted cartridge image: a 0x20-byte exheader in a two media
+    /// unit partition gives the decryptor ciphertext, so it needs a key.
+    fn encrypted_cci() -> Vec<u8> {
+        use crate::nintendo::ctr::constants::{NCCH_FLAGS_OFFSET, NCCH_FLAGS7_NOCRYPTO};
+        let mut bytes = crate::nintendo::ctr::test_fixtures::make_fake_ncsd(0x0004_0000_0003_0000);
+        bytes[0x800 + NCCH_FLAGS_OFFSET + 7] &= !NCCH_FLAGS7_NOCRYPTO;
+        bytes[0x980..0x984].copy_from_slice(&0x10u32.to_le_bytes());
+        bytes[0x904..0x908].copy_from_slice(&2u32.to_le_bytes());
+        bytes[0x124..0x128].copy_from_slice(&2u32.to_le_bytes());
+        bytes[0x104..0x108].copy_from_slice(&6u32.to_le_bytes());
+        bytes.resize(0xC00, 0);
+        bytes
+    }
+
+    /// Without 3DS keys an encrypted cartridge image the plan meant to
+    /// decrypt keeps today's outcome: refused, or compressed as it is under
+    /// `allow_encrypted`, with no scratch left behind.
+    #[cfg(not(feature = "embedded-keys"))]
+    #[tokio::test]
+    async fn an_encrypted_cci_without_keys_is_compressed_as_it_is_only_when_allowed() {
+        let lib = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        std::fs::write(lib.path().join("Game.cci"), encrypted_cci()).unwrap();
+        let listing = |dir: &Path| -> Vec<std::ffi::OsString> {
+            std::fs::read_dir(dir)
+                .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+                .unwrap_or_default()
+        };
+
+        for (allow, status) in [(false, FileStatus::Failed), (true, FileStatus::Ok)] {
+            let mut req = organize_request(lib.path(), Some(out.path()), false);
+            req.options.allow_encrypted = Some(allow);
+            let response = organize(req, &RecordingProgress::default(), CancelToken::new())
+                .await
+                .unwrap();
+            let Some(RunData::Organize(data)) = response.data else {
+                panic!("expected organize data");
+            };
+            let row = row_for(&data, "Game.cci");
+            assert_eq!(row.action, "ctr.decrypt", "{allow}");
+            assert_eq!(row.status, status, "{allow}: {:?}", row.detail);
+        }
+        assert_eq!(listing(&out.path().join("3DS")), ["Game.zcci"]);
+    }
+
+    /// Under `no_decrypt` an encrypted cartridge image is compressed as it
+    /// is, keys or not, without `allow_encrypted`.
+    #[tokio::test]
+    async fn no_decrypt_compresses_an_encrypted_cci_as_it_is() {
+        let lib = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        std::fs::write(lib.path().join("Game.cci"), encrypted_cci()).unwrap();
+        let mut req = organize_request(lib.path(), Some(out.path()), false);
+        req.options.no_decrypt = Some(true);
+        let response = organize(req, &RecordingProgress::default(), CancelToken::new())
+            .await
+            .unwrap();
+        let Some(RunData::Organize(data)) = response.data else {
+            panic!("expected organize data");
+        };
+        let row = row_for(&data, "Game.cci");
+        assert_eq!(row.action, "ctr.compress");
+        assert_eq!(row.status, FileStatus::Ok, "{:?}", row.detail);
+        assert!(out.path().join("3DS").join("Game.zcci").exists());
+    }
+
+    /// Under `no_compress` without 3DS keys, an encrypted cartridge image
+    /// the plan only decrypts is refused, or copied as it is under
+    /// `allow_encrypted`.
+    #[cfg(not(feature = "embedded-keys"))]
+    #[tokio::test]
+    async fn no_compress_without_keys_copies_an_encrypted_cci_only_when_allowed() {
+        let lib = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        let bytes = encrypted_cci();
+        std::fs::write(lib.path().join("Game.cci"), &bytes).unwrap();
+        let output = out.path().join("3DS").join("Game.cci");
+
+        for (allow, action, status) in [
+            (false, "ctr.decrypt", FileStatus::Failed),
+            (true, "copy", FileStatus::Ok),
+        ] {
+            let mut req = organize_request(lib.path(), Some(out.path()), false);
+            req.options.no_compress = Some(true);
+            req.options.allow_encrypted = Some(allow);
+            let response = organize(req, &RecordingProgress::default(), CancelToken::new())
+                .await
+                .unwrap();
+            let Some(RunData::Organize(data)) = response.data else {
+                panic!("expected organize data");
+            };
+            let row = row_for(&data, "Game.cci");
+            assert_eq!(row.action, action, "{allow}");
+            assert_eq!(row.status, status, "{allow}: {:?}", row.detail);
+            assert_eq!(output.exists(), allow, "{allow}");
+        }
+        assert_eq!(std::fs::read(&output).unwrap(), bytes);
+    }
+
+    /// With keys found, an image whose decrypt still fails (a seeded title
+    /// without its seed) is refused, or copied as it is under
+    /// `allow_encrypted`.
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn no_compress_copies_an_image_it_cannot_decrypt_only_when_allowed() {
+        use crate::nintendo::ctr::constants::{NCCH_FLAGS_OFFSET, NCCH_FLAGS7_SEED_CRYPTO};
+        let lib = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        let mut bytes = encrypted_cci();
+        bytes[0x800 + NCCH_FLAGS_OFFSET + 7] |= NCCH_FLAGS7_SEED_CRYPTO;
+        std::fs::write(lib.path().join("Game.cci"), &bytes).unwrap();
+        let output = out.path().join("3DS").join("Game.cci");
+
+        for (allow, action, status) in [
+            (false, "ctr.decrypt", FileStatus::Failed),
+            (true, "copy", FileStatus::Ok),
+        ] {
+            let mut req = organize_request(lib.path(), Some(out.path()), false);
+            req.options.no_compress = Some(true);
+            req.options.allow_encrypted = Some(allow);
+            let response = organize(req, &RecordingProgress::default(), CancelToken::new())
+                .await
+                .unwrap();
+            let Some(RunData::Organize(data)) = response.data else {
+                panic!("expected organize data");
+            };
+            let row = row_for(&data, "Game.cci");
+            assert_eq!(row.action, action, "{allow}");
+            assert_eq!(row.status, status, "{allow}: {:?}", row.detail);
+            assert_eq!(output.exists(), allow, "{allow}");
+        }
+        assert_eq!(std::fs::read(&output).unwrap(), bytes);
+    }
+
+    /// With `no_compress` and `no_decrypt` together an encrypted cartridge
+    /// image is copied as it is, keys or not.
+    #[tokio::test]
+    async fn no_compress_and_no_decrypt_copy_an_encrypted_cci() {
+        let lib = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        let bytes = encrypted_cci();
+        std::fs::write(lib.path().join("Game.cci"), &bytes).unwrap();
+        let mut req = organize_request(lib.path(), Some(out.path()), false);
+        req.options.no_compress = Some(true);
+        req.options.no_decrypt = Some(true);
+        let response = organize(req, &RecordingProgress::default(), CancelToken::new())
+            .await
+            .unwrap();
+        let Some(RunData::Organize(data)) = response.data else {
+            panic!("expected organize data");
+        };
+        let row = row_for(&data, "Game.cci");
+        assert_eq!(row.action, "copy");
+        assert_eq!(row.status, FileStatus::Ok, "{:?}", row.detail);
+        assert_eq!(
+            std::fs::read(out.path().join("3DS").join("Game.cci")).unwrap(),
+            bytes
+        );
+    }
+
+    /// Under `no_compress` a zipped cartridge is extracted: it lands as the
+    /// bare ROM, and the zip stays.
+    #[tokio::test]
+    async fn no_compress_extracts_a_zipped_cart() {
+        let lib = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        let archive = lib.path().join("Test Game.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        let options: zip::write::SimpleFileOptions = zip::write::FileOptions::default();
+        zip.start_file("Test Game.gba", options).unwrap();
+        zip.write_all(&gba_bytes()).unwrap();
+        zip.finish().unwrap();
+        let mut req = organize_request(lib.path(), Some(out.path()), false);
+        req.options.no_compress = Some(true);
+
+        let response = organize(req, &RecordingProgress::default(), CancelToken::new())
+            .await
+            .unwrap();
+        let Some(RunData::Organize(data)) = response.data else {
+            panic!("expected organize data");
+        };
+
+        let row = row_for(&data, "Test Game.zip");
+        assert_eq!(row.status, FileStatus::Ok, "{:?}", row.detail);
+        assert_eq!(row.action, "copy");
+        let output = out.path().join("Game Boy Advance").join("Test Game.gba");
+        assert_eq!(row.output.as_deref(), Some(output.as_path()));
+        assert_eq!(std::fs::read(&output).unwrap(), gba_bytes());
+        assert!(archive.exists());
+    }
+
+    mod copied_sets;
+    mod ctr_bundle;
+    #[cfg(feature = "embedded-keys")]
+    mod rvl_cdn;
+    #[cfg(feature = "embedded-keys")]
+    mod wup_cdn;
+    #[cfg(feature = "embedded-keys")]
+    mod wup_cdn_move;
 }

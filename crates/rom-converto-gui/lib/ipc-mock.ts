@@ -664,8 +664,102 @@ const PS5_PKG_INFO = {
 	file_size: 9_200_100_000,
 };
 
+const NX_FIRMWARE_INFO = {
+	kind: "nx_firmware",
+	version: "23.0.1",
+	major: 23,
+	minor: 0,
+	micro: 1,
+	nca_count: 238,
+	title_count: 121,
+	decrypted: false,
+};
+
+const NUP_INFO = {
+	kind: "nup",
+	platform: "Switch 1",
+	file_size: 4_100_000_000,
+	packages: [
+		{
+			kind: "base",
+			program_id: "0100AAAA00BBB000",
+			addon_id: null,
+			version: 0,
+			display_version: "1.0.0",
+			name: "Sample Switch Title",
+			publisher: "Sample Publisher",
+			file_count: 412,
+			logical_size: 9_800_000_000,
+			raw_files: 12,
+			zstd_files: 400,
+		},
+		{
+			kind: "update",
+			program_id: "0100AAAA00BBB800",
+			addon_id: null,
+			version: 65536,
+			display_version: "1.1.0",
+			name: "Sample Switch Title",
+			publisher: "Sample Publisher",
+			file_count: 415,
+			logical_size: 9_900_000_000,
+			raw_files: 12,
+			zstd_files: 403,
+		},
+		{
+			kind: "addon",
+			program_id: null,
+			addon_id: "0100aaaa00bbb001",
+			version: 0,
+			display_version: null,
+			name: null,
+			publisher: null,
+			file_count: 9,
+			logical_size: 120_000_000,
+			raw_files: 1,
+			zstd_files: 8,
+		},
+	],
+	icon: null,
+};
+
+const NXAR_INFO = {
+	kind: "nxar",
+	platform: "Switch 2",
+	file_size: 6_300_000_000,
+	apps: [{ id: "0400AAAA00BBB000", platform: "Switch 2", title: "Sample Switch 2 Title", publisher: "Sample Publisher" }],
+	snapshots: [
+		{
+			kind: "base",
+			app_id: "0400AAAA00BBB000",
+			program_id: "0400AAAA00BBB000",
+			addon_id: null,
+			version: 0,
+			display_version: "1.0.0",
+			file_count: 530,
+			logical_size: 14_000_000_000,
+			storage: "tree",
+		},
+		{
+			kind: "dlc",
+			app_id: "0400AAAA00BBB000",
+			program_id: null,
+			addon_id: "0400aaaa00bbb001",
+			version: 0,
+			display_version: null,
+			file_count: 20,
+			logical_size: 300_000_000,
+			storage: "tree",
+		},
+	],
+	icon: null,
+};
+
 const INFO_SAMPLES: Record<string, unknown> = {
 	nx: NX_INFO,
+	nx_firmware: NX_FIRMWARE_INFO,
+	nup: NUP_INFO,
+	nxar: NXAR_INFO,
 	ctr: CTR_INFO,
 	"ctr-bundle": CTR_BUNDLE_INFO,
 	dol: DOL_INFO,
@@ -685,8 +779,11 @@ const INFO_SAMPLES: Record<string, unknown> = {
 };
 
 function infoKindFor(path: string): string {
+	if (baseName(path).toLowerCase().includes("firmware")) return "nx_firmware";
 	const e = extOf(path);
 	if (["nsp", "xci", "nsz", "xcz"].includes(e)) return "nx";
+	if (e === "nup") return "nup";
+	if (e === "nx") return "nxar";
 	if (["bcia", "bcci", "bcxi"].includes(e)) return "ctr-bundle";
 	if (["cia", "3ds", "cci", "cxi", "ncch", "3dsx", "zcia", "zcci", "zcxi", "z3dsx"].includes(e)) return "ctr";
 	if (["gcm", "gcz"].includes(e)) return "dol";
@@ -735,6 +832,10 @@ function verifyResult(console: string): unknown {
 			return pass
 				? { ok: true, kind: "NSP", ncas: [{ ok: true, name: "program.nca", partition: null, mismatched_sections: 0 }] }
 				: { ok: false, kind: "NSP", ncas: [{ ok: false, name: "program.nca", partition: null, mismatched_sections: 1 }] };
+		case "nx2":
+			return pass
+				? { ok: true, kind: "Nup", ncas: [] }
+				: { ok: false, kind: "Nup", ncas: [{ ok: false, name: "base/romfs/data.bin: hash mismatch", partition: "package 0", mismatched_sections: 1 }] };
 		case "cso":
 			return pass ? { ok: true, mismatches: 0 } : { ok: false, mismatches: 3 };
 		case "xenon":
@@ -1009,7 +1110,8 @@ export const handlers: Record<string, Handler> = {
 		// An empty extension list matches nothing, as the Tauri command does,
 		// so folder-input ops (dat, organize) stage the directory itself.
 		if (Array.isArray(a.exts) && a.exts.length === 0) return [];
-		return [`${dir}/a.nsp`, `${dir}/b.nsp`, `${dir}/c.nsp`];
+		// Two files sit in subfolders so Merge Switch game folders has games to stage.
+		return [`${dir}/a.nsp`, `${dir}/Game A/b.nsp`, `${dir}/Game B/c.nsp`];
 	},
 	cmd_cancel: async (a) => {
 		if (typeof a.taskId === "string") cancelled.add(a.taskId);

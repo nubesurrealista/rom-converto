@@ -19,10 +19,12 @@ import { useRvlCompressStore } from "~/stores/rvl-compress";
 import { useWupCompressStore } from "~/stores/wup-compress";
 import { useXenonCompressStore } from "~/stores/xenon-compress";
 import { nxKeysColor, nxKeysDisplay } from "./nx-keys";
+import { nxPackDef } from "./nx-archive";
 import {
 	NX_KEYS_AUTO,
 	NX_KEYS_TOOLTIP,
 	commonOptions,
+	deleteSourceField,
 	recursiveFields,
 	runArgs,
 	runnerDerivedOutput,
@@ -84,7 +86,7 @@ function outputRows(opts: { template?: boolean; report?: "field" | "static" }): 
 			label: "Template",
 			color: "blue",
 			tooltip:
-				"Output path template applied per file. Available tokens are {title}, {titleId}, {region}, {console}, {serial}, {ext} and {basename}. A missing token falls back to the input's file name.",
+				"Output path template applied per file. Available tokens are {title}, {titleId}, {region}, {console}, {serial}, {version}, {displayVersion}, {contentType}, {baseTitleId}, {disc}, {contentId}, {ext} and {basename}. A missing token falls back to the input's file name.",
 			display: (s) => s.outputTemplate || "",
 			placeholder: "None",
 			set: (s, v) => {
@@ -152,6 +154,7 @@ const discFields = (hint: string) => [
 		options: Object.entries(CHUNK_LABELS).map(([value, label]) => ({ value: Number(value), label })),
 	},
 	...recursiveFields(),
+	deleteSourceField(),
 ];
 
 export const compressOps: OpDef[] = [
@@ -215,6 +218,7 @@ export const compressOps: OpDef[] = [
 				color: nxKeysColor,
 			},
 			...recursiveFields(),
+			deleteSourceField(),
 		],
 		outputRows: outputRows({ template: true, report: "field" }),
 		showVerify: true,
@@ -345,15 +349,24 @@ export const compressOps: OpDef[] = [
 			},
 			{
 				kind: "toggle",
+				key: "decrypt",
+				label: "Decrypt encrypted ROMs",
+				tooltip:
+					"Decrypts an encrypted ROM into a temporary file next to the output, then compresses it. Needs free space for one more copy of the ROM while it runs. Already decrypted ROMs are compressed directly. Seeds resolve locally from seeddb.bin, falling back to Nintendo's API.",
+			},
+			{
+				kind: "toggle",
 				key: "allowEncrypted",
 				label: "Allow encrypted input",
 				tooltip:
-					"Lets you compress a ROM that still looks encrypted, even though encrypted data barely compresses. Decrypt it first for real savings.",
+					"Lets you compress a ROM that still looks encrypted, even though encrypted data barely compresses. Turn on Decrypt encrypted ROMs for real savings.",
 				note: (s) =>
 					s.allowEncrypted &&
-					"Compresses even if the ROM looks encrypted. Encrypted 3DS ROMs barely compress; ctr decrypt first for real savings.",
+					!s.decrypt &&
+					"Compresses even if the ROM looks encrypted. Encrypted 3DS ROMs barely compress; turn on Decrypt encrypted ROMs for real savings.",
 			},
 			...recursiveFields(),
+			deleteSourceField(),
 		],
 		outputRows: outputRows({ template: true, report: "static" }),
 		actionNote:
@@ -368,6 +381,7 @@ export const compressOps: OpDef[] = [
 				{
 					level: store.level,
 					allow_encrypted: store.allowEncrypted,
+					decrypt: store.decrypt,
 					...derived.options,
 					...commonOptions(store),
 				},
@@ -375,7 +389,8 @@ export const compressOps: OpDef[] = [
 				taskId,
 			);
 		},
-		chips: (s) => `level ${s.level}${s.allowEncrypted ? " · allow-encrypted" : ""}`,
+		chips: (s) =>
+			`level ${s.level}${s.decrypt ? " · decrypt" : ""}${s.allowEncrypted ? " · allow-encrypted" : ""}`,
 	},
 
 	{
@@ -406,7 +421,7 @@ export const compressOps: OpDef[] = [
 				],
 				hint: "Auto picks CD for .cue and .gdi, probes CD vs DVD from an .iso, or LD for .avi input. Override only when detection is wrong.",
 				tooltip:
-					"CD mode writes CD-style CHDs: every track of a .cue, a GD-ROM layout from a .gdi, or a single MODE1/2048 track from a CD-media .iso (PS1, PS2 CD). DVD mode writes DVD-style CHDs (PS2 DVD, PSP). LD mode writes a LaserDisc CHD from an .avi rip.",
+					"CD mode writes CD-style CHDs: every track of a .cue, a GD-ROM layout from a .gdi, or a single MODE1/2048 track from a CD-media .iso (PS1, PS2 CD). DVD mode writes DVD-style CHDs (PS2 DVD, PSP, PS3). LD mode writes a LaserDisc CHD from an .avi rip.",
 			},
 			{
 				kind: "number",
@@ -450,7 +465,15 @@ export const compressOps: OpDef[] = [
 				tooltip:
 					"How hard each selected codec works to compress. Higher is smaller but slower, and only applies to the codecs chosen above. Not used in LD mode.",
 			},
+			{
+				kind: "toggle",
+				key: "decrypt",
+				label: "Decrypt PS3",
+				tooltip:
+					"Decrypts an encrypted PS3 ISO while compressing it. Needs the disc key from a .dkey or .key file next to the ISO, a ps3_disc.keys file, or the built-in database. Does nothing for other consoles.",
+			},
 			...recursiveFields(),
+			deleteSourceField(),
 		],
 		outputRows: outputRows({ template: true, report: "field" }),
 		showVerify: true,
@@ -468,6 +491,7 @@ export const compressOps: OpDef[] = [
 					level: store.level,
 					mode: store.mode === "auto" ? null : store.mode,
 					hunk_size: store.hunkSize || null,
+					decrypt: store.decrypt,
 					...commonOptions(store),
 				},
 				false,
@@ -475,7 +499,7 @@ export const compressOps: OpDef[] = [
 				store.reportFile || null,
 			),
 		chips: (s) =>
-			`${s.mode}${s.codecs.length ? ` · ${s.codecs.join(", ")}` : ""}${s.level ? ` · level ${s.level}` : ""}${s.hunkSize ? ` · hunk ${s.hunkSize}` : ""}`,
+			`${s.mode}${s.codecs.length ? ` · ${s.codecs.join(", ")}` : ""}${s.level ? ` · level ${s.level}` : ""}${s.hunkSize ? ` · hunk ${s.hunkSize}` : ""}${s.decrypt ? " · decrypt" : ""}`,
 	},
 
 	{
@@ -513,6 +537,7 @@ export const compressOps: OpDef[] = [
 					"Block size in bytes, a power of two. Defaults to 2048, or 16384 for inputs of 2 GiB and beyond, matching maxcso.",
 			},
 			...recursiveFields(),
+			deleteSourceField(),
 		],
 		outputRows: outputRows({ template: true, report: "field" }),
 		showVerify: true,
@@ -551,7 +576,7 @@ export const compressOps: OpDef[] = [
 		acceptedExts: ["iso", ...ARCHIVE_EXTS],
 		browseFilters: [{ name: "Xbox 360", extensions: ["iso"] }],
 		browseAlsoDirectory: true,
-		fields: [...recursiveFields()],
+		fields: [...recursiveFields(), deleteSourceField(true)],
 		outputRows: outputRows({ template: true, report: "field" }),
 		showVerify: true,
 		verifyLabel: "Compute output hash",
@@ -563,7 +588,7 @@ export const compressOps: OpDef[] = [
 				"xenon.compress",
 				item.path,
 				outPath(store, deriveZarPath(item.path)),
-				commonOptions(store),
+				commonOptions(store, true),
 				false,
 				taskId,
 				store.reportFile || null,
@@ -605,10 +630,13 @@ export const compressOps: OpDef[] = [
 					inputs: [item.path],
 					on_conflict: store.onConflict,
 					skip_space_check: store.skipSpaceCheck,
+					delete_source: store.deleteSource,
 				},
 				false,
 				taskId,
 			),
 		chips: (s) => `level ${s.level}`,
 	},
+	nxPackDef("nx"),
+	nxPackDef("nx2"),
 ];

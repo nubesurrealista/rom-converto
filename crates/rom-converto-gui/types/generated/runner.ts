@@ -323,7 +323,59 @@ export type RunData = PlanLine | RunPlansData | FileDigests | Array<HashRow> | R
  * Per-operation options accepted in a [`RunRequest`], validated
  * per-operation by the handler that reads them.
  */
-export type RunOptions = { config: string | null, preset: string | null, on_conflict: string | null, recursive: boolean | null, output_dir: string | null, output_template: string | null, max_depth: number | null, report: string | null, format: string | null, block_size: number | null, hunk_size: number | null, codecs: Array<string> | null, mode: string | null, parent: string | null, full: boolean | null, fix: boolean | null, level: number | null, chunk_size: number | null, skip_verify: boolean | null, deep: boolean | null, deep_verify: boolean | null, algo: string | null, allow_encrypted: boolean | null, content_hashes: boolean | null, trim: boolean | null, compress: boolean | null, cleanup: boolean | null, ensure_ticket_exists: boolean | null, decrypt: boolean | null, output_dir_cia: string | null, keys: string | null, block_size_exp: number | null, key: string | null, extensions: string | null, playlist_mode: string | null, api_base: string | null, input_checksum_min: string | null, input_checksum_max: string | null, inputs: Array<WupTitleInputOption> | null, platform: string | null, dat_id: string | null, dat_name: string | null, subset: string | null, skip_space_check: boolean | null, verify_after: boolean | null, quick: boolean | null, skip_probe: boolean | null, media_patch: boolean | null, title: string | null, dat: boolean | null, move_source: boolean | null, playlists: boolean | null, input_exclude: Array<string> | null, filter_regex: Array<string> | null, filter_regex_exclude: Array<string> | null, filter_language: Array<string> | null, filter_region: Array<string> | null, no_type: Array<string> | null, only_type: Array<string> | null, only_retail: boolean | null, single: boolean | null, prefer_game_regex: Array<string> | null, prefer_verified: boolean | null, prefer_good: boolean | null, prefer_language: Array<string> | null, prefer_region: Array<string> | null, prefer_revision: string | null, prefer_retail: boolean | null, prefer_parent: boolean | null, prefer_filename_regex: Array<string> | null, dir_letter: boolean | null, dir_letter_count: number | null, dir_letter_limit: number | null, dir_letter_group: boolean | null, multi_disc_dirs: boolean | null, zip_format: string | null, zip_exclude: string | null, link_mode: string | null, symlink_relative: boolean | null, remove_headers: Array<string> | null, trim_add_padding: boolean | null, patch: Array<string> | null, patch_only: boolean | null, clean: boolean | null, clean_exclude: Array<string> | null, clean_backup: string | null, move_delete_dirs: string | null, };
+export type RunOptions = { config: string | null, preset: string | null, on_conflict: string | null, recursive: boolean | null, output_dir: string | null, output_template: string | null, max_depth: number | null, report: string | null, format: string | null, compression: string | null, block_size: number | null, hunk_size: number | null, codecs: Array<string> | null, mode: string | null, parent: string | null, full: boolean | null, fix: boolean | null, level: number | null, chunk_size: number | null, skip_verify: boolean | null, deep: boolean | null, deep_verify: boolean | null, algo: string | null, allow_encrypted: boolean | null, content_hashes: boolean | null, trim: boolean | null, compress: boolean | null, cleanup: boolean | null, ensure_ticket_exists: boolean | null, decrypt: boolean | null, output_dir_cia: string | null, keys: string | null, block_size_exp: number | null, key: string | null, 
+/**
+ * 3DS seed database read instead of searching for `seeddb.bin`; a seed
+ * it lacks is an error, with no CDN fetch.
+ */
+seeddb: string | null, extensions: string | null, playlist_mode: string | null, api_base: string | null, input_checksum_min: string | null, input_checksum_max: string | null, inputs: Array<WupTitleInputOption> | null, platform: string | null, dat_id: string | null, dat_name: string | null, subset: string | null, skip_space_check: boolean | null, verify_after: boolean | null, quick: boolean | null, skip_probe: boolean | null, media_patch: boolean | null, title: string | null, disc_id: string | null, splash: string | null, icon0: string | null, pic1: string | null, dat: boolean | null, move_source: boolean | null, 
+/**
+ * Deletes each converted input with every file it consists of once its
+ * output was written (and, with `verify_after`, passed its check), then
+ * the folders that leaves empty. Only operations whose output replaces
+ * their input accept it.
+ */
+delete_source: boolean | null, 
+/**
+ * The folder a single `delete_source` run was queued from: folder pruning stops there.
+ */
+source_root: string | null, playlists: boolean | null, bundle: boolean | null, 
+/**
+ * Organize copies an Xbox full disc image instead of converting it to
+ * XISO.
+ */
+no_trim: boolean | null, 
+/**
+ * Organize copies a CHD v1-4, GCZ, or WIA instead of migrating it.
+ */
+no_migrate: boolean | null, 
+/**
+ * Organize never decrypts: an encrypted 3DS image is compressed as it
+ * is, a 3DS CDN title becomes an encrypted CIA, an encrypted PS3 ISO or
+ * a Wii U disc image is copied, and a Wii U CDN title or split WUD set
+ * is skipped.
+ */
+no_decrypt: boolean | null, 
+/**
+ * Organize copies a file in its current format instead of compressing
+ * it, and a cue or gdi set with its tracks renamed to match the sheet;
+ * a file inside an archive is extracted and copied uncompressed. An
+ * encrypted 3DS image is only decrypted, a 3DS CDN title becomes a
+ * decrypted CIA, and a Wii U CDN title or a split WUD set is skipped.
+ */
+no_compress: boolean | null, input_exclude: Array<string> | null, filter_regex: Array<string> | null, filter_regex_exclude: Array<string> | null, filter_language: Array<string> | null, filter_region: Array<string> | null, no_type: Array<string> | null, only_type: Array<string> | null, only_retail: boolean | null, single: boolean | null, prefer_game_regex: Array<string> | null, prefer_verified: boolean | null, prefer_good: boolean | null, prefer_language: Array<string> | null, prefer_region: Array<string> | null, prefer_revision: string | null, prefer_retail: boolean | null, prefer_parent: boolean | null, prefer_filename_regex: Array<string> | null, dir_letter: boolean | null, dir_letter_count: number | null, dir_letter_limit: number | null, dir_letter_group: boolean | null, multi_disc_dirs: boolean | null, zip_format: string | null, archive_format: string | null, zip_exclude: string | null, link_mode: string | null, symlink_relative: boolean | null, remove_headers: Array<string> | null, trim_add_padding: boolean | null, patch: Array<string> | null, 
+/**
+ * The single patch file `patch.apply` applies.
+ */
+patch_file: string | null, patch_only: boolean | null, clean: boolean | null, clean_exclude: Array<string> | null, clean_backup: string | null, move_delete_dirs: string | null, 
+/**
+ * `nx.extract` writes only the RomFS. Neither this nor `exefs` set writes both.
+ */
+romfs: boolean | null, 
+/**
+ * `nx.extract` writes only the ExeFS. Neither this nor `romfs` set writes both.
+ */
+exefs: boolean | null, };
 
 /**
  * Result of a report-capable command. The message drives the operation log;

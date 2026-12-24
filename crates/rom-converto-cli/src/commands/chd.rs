@@ -1,13 +1,13 @@
 use crate::commands::cso::CsoFormatArg;
 use crate::commands::info_command::InfoCommand;
-use crate::commands::{BatchArgs, ConflictArgs, OutputArgs};
+use crate::commands::{BatchArgs, ConflictArgs, OutputArgs, SourceArgs};
 use clap::{Parser, Subcommand};
 use rom_converto_lib::disc::chd::ChdCodec;
 use std::path::PathBuf;
 
 use crate::commands::support::{
-    ALL_IMAGE_EXTS, DispatchCtx, disc_mode_name, maybe_log_dvd_codec_tip, require_info_input,
-    require_input, resolve_chd_codecs, resolved_dvd_mode,
+    ALL_IMAGE_EXTS, DispatchCtx, disc_mode_name, maybe_log_dvd_codec_tip, require_input,
+    resolve_chd_codecs, resolved_dvd_mode,
 };
 use crate::util::{WriteDecision, ensure_input_exists, resolve_policy};
 use crate::{batch, config, dry_run, info_print};
@@ -49,11 +49,11 @@ pub enum ChdCommands {
 /// Compress a disc image to a CHD (Compressed Hunks of Data) file
 #[derive(Parser, Debug, Clone, Eq, PartialEq)]
 #[command(
-    long_about = "Compress a disc image to a CHD (Compressed Hunks of Data) file\n\nA .cue input (with its .bin) becomes a CD-mode CHD, and a Dreamcast .gdi set becomes a GD-ROM CHD with its track files and the gaps between them laid out as chdman createcd does. An .iso is probed for its console family: CD-media images (PS1, PS2-CD) become CD-mode CHDs with a single MODE1/2048 track (the chdman createcd equivalent), DVD-media images (PS2-DVD, PSP) become DVD-mode CHDs (the createdvd equivalent). An .avi input auto-detects LaserDisc mode (the chdman createld equivalent): avhuff-compressed audio/video with VBI metadata. The mode is picked automatically so the createcd/createdvd mixup cannot happen. Default codecs match chdman (CD: cdlz,cdzl,cdfl; DVD: lzma,zlib,huff,flac) and every emulator reads them, including AetherSX2/NetherSX2; pick your own with --codecs. LaserDisc CHDs always use avhuff and ignore --codecs, --level, and --hunk-size.",
+    long_about = "Compress a disc image to a CHD (Compressed Hunks of Data) file\n\nA .cue input (with its .bin) becomes a CD-mode CHD, and a Dreamcast .gdi set becomes a GD-ROM CHD with its track files and the gaps between them laid out as chdman createcd does. An .iso is probed for its console family: CD-media images (PS1, PS2-CD) become CD-mode CHDs with a single MODE1/2048 track (the chdman createcd equivalent), DVD-media images (PS2-DVD, PSP) and decrypted PS3 images become DVD-mode CHDs (the createdvd equivalent). An encrypted PS3 image is refused unless --decrypt is given. An .avi input auto-detects LaserDisc mode (the chdman createld equivalent): avhuff-compressed audio/video with VBI metadata. The mode is picked automatically so the createcd/createdvd mixup cannot happen. Default codecs match chdman (CD: cdlz,cdzl,cdfl; DVD: lzma,zlib,huff,flac) and every emulator reads them, including AetherSX2/NetherSX2; pick your own with --codecs. LaserDisc CHDs always use avhuff and ignore --codecs, --level, and --hunk-size.",
     after_long_help = "EXAMPLES:\n  Single file:     rom-converto chd compress game.cue\n  Explicit output: rom-converto chd compress game.iso out.chd\n  Whole folder:    rom-converto chd compress -R ./roms --output-dir ./chd\n"
 )]
 pub struct CompressCommand {
-    /// Input image (.cue or .gdi with its tracks, .iso with CD/DVD media auto-detected, or .avi for LaserDisc), or a directory with --recursive
+    /// Input image (.cue or .gdi with its tracks, .iso with CD/DVD media auto-detected including decrypted PS3 discs, or .avi for LaserDisc), or a directory with --recursive
     #[arg(value_name = "INPUT")]
     pub input: PathBuf,
 
@@ -77,7 +77,7 @@ pub struct CompressCommand {
     #[arg(long, conflicts_with_all = ["cd", "ld"])]
     pub dvd: bool,
 
-    /// Force CD mode (a .cue or .gdi sheet, or a CD-media .iso)
+    /// Force CD mode (a .cue or .gdi sheet, or a CD-media .iso; not for PS3 images)
     #[arg(long, conflicts_with_all = ["dvd", "ld"])]
     pub cd: bool,
 
@@ -102,6 +102,14 @@ pub struct CompressCommand {
     )]
     pub level: Option<i32>,
 
+    /// Decrypt an encrypted PS3 ISO while compressing. The disc key comes from --key, else a .dkey or .key next to the ISO, a ps3_disc.keys file or the built-in database
+    #[arg(long)]
+    pub decrypt: bool,
+
+    /// Disc key file for --decrypt: a .dkey, a raw .key or a disc key list such as ps3_disc.keys. Only this file is used, and each disc takes the key from it that decrypts the disc
+    #[arg(long, value_name = "FILE", requires = "decrypt")]
+    pub key: Option<PathBuf>,
+
     #[command(flatten)]
     pub conflict: ConflictArgs,
 
@@ -111,6 +119,9 @@ pub struct CompressCommand {
 
     #[command(flatten)]
     pub batch: BatchArgs,
+
+    #[command(flatten)]
+    pub source: SourceArgs,
 }
 
 /// Rewrite a legacy CHD as a version 5 CHD
@@ -141,7 +152,7 @@ pub struct MigrateCommand {
     pub out: OutputArgs,
 
     /// Replace the source file with the migrated v5 CHD instead of writing a .v5.chd sibling
-    #[arg(long = "in-place", conflicts_with_all = ["output", "output_flag", "output_dir", "output_template"])]
+    #[arg(long = "in-place", conflicts_with_all = ["output", "output_flag", "output_dir", "output_template", "delete_source"])]
     pub in_place: bool,
 
     /// Hunk size in bytes, a multiple of the source's unit size. Defaults to the source's hunk size
@@ -170,6 +181,9 @@ pub struct MigrateCommand {
 
     #[command(flatten)]
     pub batch: BatchArgs,
+
+    #[command(flatten)]
+    pub source: SourceArgs,
 }
 
 /// Extract a CHD back to .cue plus one .bin per track (CD) or .iso (DVD)
@@ -351,6 +365,9 @@ pub async fn run(command: ChdCommands, ctx: DispatchCtx<'_>) -> Result<()> {
             options.codecs = codecs.map(|c| c.iter().map(ToString::to_string).collect());
             options.level = cmd.level.or(eff.level);
             options.mode = mode.map(|m| disc_mode_name(m).to_string());
+            options.decrypt = Some(cmd.decrypt);
+            options.key = cmd.key;
+            cmd.source.apply(&mut options);
             batch::run(
                 &run,
                 "chd.compress",
@@ -367,6 +384,8 @@ pub async fn run(command: ChdCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 codecs: resolve_chd_codecs(cmd.codecs.clone(), &eff.codecs)?,
                 level: cmd.level.or(eff.level),
                 force: cmd.conflict.force || cmd.in_place,
+                ps3_key: None,
+                decrypt: false,
             };
             // --in-place names the destination itself, so a configured
             // output directory must not pull the write elsewhere.
@@ -447,6 +466,7 @@ pub async fn run(command: ChdCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 .codecs
                 .map(|c| c.iter().map(ToString::to_string).collect());
             options.level = opts.level;
+            cmd.source.apply(&mut options);
             batch::run(&run, "chd.migrate", cmd.input, explicit, options).await?;
         }
         ChdCommands::Extract(cmd) => {
@@ -504,7 +524,8 @@ pub async fn run(command: ChdCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                         cmd.input.display()
                     );
                 }
-                let resolved = rom_converto_lib::util::resolve_input(&cmd.input, &["chd"])?;
+                let resolved =
+                    rom_converto_lib::util::resolve_input(&cmd.input, &["chd"], &cancel)?;
                 verify_chd(
                     &progress,
                     resolved.path().to_path_buf(),
@@ -543,17 +564,13 @@ pub async fn run(command: ChdCommands, ctx: DispatchCtx<'_>) -> Result<()> {
             .await?;
         }
         ChdCommands::Info(cmd) => {
-            if cmd.keys.is_some() {
-                anyhow::bail!("--keys is only supported by nx, wup, and ps3 info");
-            }
             if cmd.save_icon.is_some() {
                 anyhow::bail!(
                     "--save-icon is not supported for chd: the format has no embedded artwork"
                 );
             }
-            let input = require_info_input(&cmd.input)?;
-            ensure_input_exists(input)?;
-            let resolved = rom_converto_lib::util::resolve_input(input, ALL_IMAGE_EXTS)?;
+            let input = cmd.prepared_input(None)?;
+            let resolved = rom_converto_lib::util::resolve_input(input, ALL_IMAGE_EXTS, &cancel)?;
             let info = rom_converto_lib::disc::chd::info::read_info(resolved.path())?;
             info_print::print(&rom_converto_lib::info::InfoResult::Chd(info), cmd.json)?;
         }

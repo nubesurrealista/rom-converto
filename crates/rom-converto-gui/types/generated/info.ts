@@ -218,7 +218,11 @@ export type CtrInfo = { format: CtrFormat, physical_bytes: number, title_id: str
  * Normalized Game/Update/DLC/Demo/System classification derived from
  * `title_id`.
  */
-content_kind: ContentKind | null, smdh: CtrSmdhInfo | null, icon: Image | null, small_icon: Image | null, compressed: boolean, 
+content_kind: ContentKind | null, 
+/**
+ * TMD title version of a CIA. `None` for other formats.
+ */
+title_version: number | null, smdh: CtrSmdhInfo | null, icon: Image | null, small_icon: Image | null, compressed: boolean, 
 /**
  * NCSD partition table entries. Empty for non-NCSD inputs.
  */
@@ -267,7 +271,7 @@ export type CtrSmdhTitle = { language: string, short_description: string, long_d
 /**
  * A PlayStation-family disc found inside a container image.
  */
-export type DiscContent = { "kind": "psx" } & PsxInfo | { "kind": "psp" } & PspInfo;
+export type DiscContent = { "kind": "psx" } & PsxInfo | { "kind": "psp" } & PspInfo | { "kind": "ps3" } & Ps3Info;
 
 /**
  * Fields of the Game Boy cartridge header, with both checksums the format
@@ -351,7 +355,7 @@ export type Image = { png_bytes: Array<number>, width: number, height: number, }
  * Per-console metadata read by [`read_info`], tagged with a `kind`
  * field on the wire.
  */
-export type InfoResult = { "kind": "chd" } & ChdInfo | { "kind": "cso" } & CsoInfo | { "kind": "ctr" } & CtrInfo | { "kind": "dol" } & DolInfo | { "kind": "rvl" } & RvlInfo | { "kind": "wup" } & WupInfo | { "kind": "nx" } & NxInfo | { "kind": "xbox" } & XisoInfo | { "kind": "xenon" } & ZarInfo | { "kind": "ps3" } & Ps3Info | { "kind": "psx" } & PsxInfo | { "kind": "psp" } & PspInfo | { "kind": "laser_disc" } & LdAviInfo | { "kind": "ntr" } & NtrInfo | { "kind": "retro" } & RetroInfo | { "kind": "pbp" } & PbpInfo | { "kind": "vpk" } & VpkInfo | { "kind": "pkg" } & PkgInfo | { "kind": "ps4_pkg" } & Ps4PkgInfo | { "kind": "ps5_pkg" } & Ps5PkgInfo;
+export type InfoResult = { "kind": "chd" } & ChdInfo | { "kind": "cso" } & CsoInfo | { "kind": "ctr" } & CtrInfo | { "kind": "dol" } & DolInfo | { "kind": "rvl" } & RvlInfo | { "kind": "wup" } & WupInfo | { "kind": "nx" } & NxInfo | { "kind": "nx_firmware" } & NxFirmwareInfo | { "kind": "nup" } & NupInfo | { "kind": "nxar" } & NxarInfo | { "kind": "xbox" } & XisoInfo | { "kind": "xenon" } & ZarInfo | { "kind": "ps3" } & Ps3Info | { "kind": "psx" } & PsxInfo | { "kind": "psp" } & PspInfo | { "kind": "laser_disc" } & LdAviInfo | { "kind": "ntr" } & NtrInfo | { "kind": "retro" } & RetroInfo | { "kind": "pbp" } & PbpInfo | { "kind": "vpk" } & VpkInfo | { "kind": "pkg" } & PkgInfo | { "kind": "ps4_pkg" } & Ps4PkgInfo | { "kind": "ps5_pkg" } & Ps5PkgInfo;
 
 /**
  * Fields of the Dreamcast IP header, with the area and peripheral fields
@@ -444,6 +448,35 @@ export type NtrInfo = { physical_bytes: number, game_title: string, game_code: s
 export type NtrSecureAreaState = "not_present" | "encrypted" | "decrypted";
 
 /**
+ * Payload for [`crate::info::InfoResult::Nup`].
+ */
+export type NupInfo = { 
+/**
+ * "Switch 1", "Switch 2" or "Unknown": Switch 2 when any base or update
+ * `main.npdm` shows it (a Switch 2 upgrade of a Switch 1 base
+ * included), else Switch 1 when any shows that.
+ */
+platform: string, file_size: number, packages: Array<NupPackageInfo>, 
+/**
+ * Icon of the first package that has one.
+ */
+icon: Image | null, };
+
+export type NupPackageInfo = { 
+/**
+ * `base`, `update` or `addon`.
+ */
+kind: string, 
+/**
+ * Program id as 16 hex digits; `None` for an add-on.
+ */
+program_id: string | null, 
+/**
+ * Add-on id as 16 hex digits; `None` for a program.
+ */
+addon_id: string | null, version: number, display_version: string | null, name: string | null, publisher: string | null, file_count: number, logical_size: number, raw_files: number, zstd_files: number, };
+
+/**
  * Fields of the N64 cartridge header, with the boot code CRC used to
  * identify the CIC lockout chip.
  */
@@ -470,6 +503,23 @@ export type NxControl = { titles: Array<NxNacpTitle>, display_version: string, s
  * NSP/NSZ are digital packages.
  */
 export type NxDistribution = "digital" | "cartridge";
+
+/**
+ * Version and content counts of a Switch firmware dump.
+ */
+export type NxFirmwareInfo = { 
+/**
+ * Display version from the SystemVersion title, such as `23.0.1`.
+ */
+version: string, major: number, minor: number, micro: number, nca_count: number, 
+/**
+ * Meta NCAs, one per title.
+ */
+title_count: number, 
+/**
+ * True when every NCA carries the `DNCA` magic NxEmu installs from.
+ */
+decrypted: boolean, };
 
 /**
  * CNMT / NACP / icon fields populated when `prod.keys` is available.
@@ -527,6 +577,39 @@ export type NxNacpTitle = { language: string, name: string, publisher: string, }
  * dumps ship `.cert`, CDN exports ship `.xml`, and so on).
  */
 export type NxStructure = "unknown" | "scene" | "converted" | "cdn" | "homebrew";
+
+export type NxarAppInfo = { 
+/**
+ * Application id as 16 hex digits.
+ */
+id: string, platform: string, title: string | null, publisher: string | null, };
+
+/**
+ * Payload for [`crate::info::InfoResult::Nxar`].
+ */
+export type NxarInfo = { 
+/**
+ * "Switch 1", "Switch 2" or "Unknown", from the first application.
+ */
+platform: string, file_size: number, apps: Array<NxarAppInfo>, snapshots: Array<NxarSnapshotInfo>, 
+/**
+ * Icon of the first application that has one.
+ */
+icon: Image | null, };
+
+export type NxarSnapshotInfo = { 
+/**
+ * `base`, `update`, `dlc`, `standalone_update` or `unknown`.
+ */
+kind: string, 
+/**
+ * Owning application id as 16 hex digits.
+ */
+app_id: string, program_id: string | null, addon_id: string | null, version: number, display_version: string | null, file_count: number, logical_size: number, 
+/**
+ * `native` when the snapshot keeps its NCA content id, else `tree`.
+ */
+storage: string, };
 
 /**
  * Which disc/partition layout a probed base corresponds to.

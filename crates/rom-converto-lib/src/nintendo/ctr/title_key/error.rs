@@ -7,13 +7,13 @@ pub enum TitleKeyError {
     InvalidLength(#[from] InvalidLength),
 
     #[error(transparent)]
-    CipherInvalidLength(#[from] aes::cipher::InvalidLength),
-
-    #[error(transparent)]
     FromHexError(#[from] hex::FromHexError),
 
     #[error("padding invalid: {0}")]
     PadError(String),
+
+    #[error(transparent)]
+    NoEmbeddedKeys(#[from] crate::util::embedded_keys::NoEmbeddedKeys),
 }
 
 pub type TitleKeyResult<T> = Result<T, TitleKeyError>;

@@ -35,6 +35,30 @@ pub fn derive_decrypted_path(input: &Path) -> PathBuf {
     input.with_extension(new_ext)
 }
 
+/// Derives the NxEmu firmware output path for the dump folder or zip at
+/// `input`: a `.zip` extension (case-insensitive) becomes `.dnsp`, and a
+/// folder name gets `.dnsp` appended, so `Firmware 23.0.1` keeps its
+/// dots.
+pub fn derive_firmware_path(input: &Path) -> PathBuf {
+    // `.` and `..` name no folder; `absolute` resolves a trailing `.`
+    // but keeps a trailing `..`, which only canonicalizing names.
+    let input = if input.file_name().is_some() {
+        input.to_path_buf()
+    } else {
+        std::path::absolute(input)
+            .ok()
+            .filter(|path| path.file_name().is_some())
+            .or_else(|| input.canonicalize().ok())
+            .unwrap_or_else(|| input.to_path_buf())
+    };
+    if crate::util::fs::has_ext(&input, "zip") {
+        return input.with_extension("dnsp");
+    }
+    let mut name = input.file_name().unwrap_or_default().to_os_string();
+    name.push(".dnsp");
+    input.with_file_name(name)
+}
+
 /// Derives the default merge output for `first_input`: its stem plus
 /// ` (Merged)` and the requested container extension, beside the input.
 pub fn derive_merged_path(first_input: &Path, ext: &str) -> PathBuf {
@@ -51,6 +75,15 @@ pub fn derive_split_dir(input: &Path) -> PathBuf {
     let mut name = stem.to_os_string();
     name.push("_split");
     input.with_file_name(name)
+}
+
+/// Derives the default extract output directory for `first_input`: its
+/// stem, beside it, with archive wrappers stripped the way every default
+/// output is, so `/roms/Game [0100][v0].nsp` yields `/roms/Game [0100][v0]`.
+pub fn derive_extract_dir(first_input: &Path) -> PathBuf {
+    first_input.with_file_name(crate::util::derive_output_stem(
+        first_input.file_name().unwrap_or_default(),
+    ))
 }
 
 #[cfg(test)]
@@ -170,6 +203,22 @@ mod tests {
         assert_eq!(
             derive_merged_path(Path::new("/roms/game.iso.zip"), "xci"),
             PathBuf::from("/roms/game (Merged).xci")
+        );
+    }
+
+    #[test]
+    fn extract_dir_is_the_first_input_stem() {
+        assert_eq!(
+            derive_extract_dir(Path::new("/roms/Game [0100][v0].nsp")),
+            PathBuf::from("/roms/Game [0100][v0]")
+        );
+        assert_eq!(
+            derive_extract_dir(Path::new("/roms/Game.XCZ")),
+            PathBuf::from("/roms/Game")
+        );
+        assert_eq!(
+            derive_extract_dir(Path::new("/roms/Game.nsp.zip")),
+            PathBuf::from("/roms/Game")
         );
     }
 }

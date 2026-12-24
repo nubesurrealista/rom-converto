@@ -1,15 +1,17 @@
 use crate::commands::info_command::InfoCommand;
-use crate::commands::{BatchArgs, ConflictArgs, OutputArgs};
+use crate::commands::{BatchArgs, ConflictArgs, KeysArgs, OutputArgs, SourceArgs};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 use crate::commands::support::{
-    ALL_IMAGE_EXTS, DispatchCtx, print_rvz_structure, require_dir, require_info_input,
-    require_input, resolve_migrate_opts, save_rvl_image, verify_gate,
+    ALL_IMAGE_EXTS, DispatchCtx, print_rvz_structure, require_dir, require_input,
+    resolve_migrate_opts, save_rvl_image, verify_gate,
 };
 use crate::util::{ensure_input_exists, resolve_policy};
 use crate::{batch, config, info_print};
 use anyhow::Result;
+use rom_converto_lib::keys::console::{Console, prepare};
+use rom_converto_lib::nintendo::disc::convert::DiscFormat;
 use rom_converto_lib::nintendo::disc::legacy::ALL_MIGRATE_FORMATS;
 use rom_converto_lib::nintendo::disc::rvz::RvzCompressOptions;
 use rom_converto_lib::nintendo::rvl::verify::{RvlVerifyOptions, verify_rvl};
@@ -20,6 +22,8 @@ use rom_converto_lib::util::{CancelToken, oversized_rvz_chunk};
 #[derive(Subcommand, Debug, Eq, PartialEq)]
 pub enum RvlCommands {
     Compress(CompressDiscCommand),
+    CdnToWad(CdnToWadCommand),
+    Convert(ConvertDiscCommand),
     Migrate(MigrateDiscCommand),
     Decompress(DecompressDiscCommand),
     Verify(VerifyDiscCommand),
@@ -57,7 +61,12 @@ pub struct MigrateDiscCommand {
 
     /// Zstandard compression level (signed, negative levels allowed).
     /// Defaults to 22 (archive quality)
-    #[arg(long, short = 'l')]
+    #[arg(
+        long,
+        short = 'l',
+        allow_hyphen_values = true,
+        value_parser = clap::value_parser!(i32).range(-22..=22)
+    )]
     pub level: Option<i32>,
 
     /// RVZ chunk size in bytes. Must be a power of two between 32 KiB
@@ -81,6 +90,9 @@ pub struct MigrateDiscCommand {
     /// Migrate every WIA, GCZ and NKit image found in the INPUT directory (detected by content)
     #[arg(long, short = 'R', default_value_t = false)]
     pub recursive: bool,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
 }
 
 /// Verify a Wii disc image
@@ -108,6 +120,9 @@ pub struct VerifyDiscCommand {
     /// Maximum directory depth when --recursive is set. 1 = top level only. Omit for unlimited
     #[arg(long = "max-depth", value_name = "N", requires = "recursive")]
     pub max_depth: Option<usize>,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
 }
 
 /// Compress a Wii disc image to RVZ
@@ -139,7 +154,12 @@ pub struct CompressDiscCommand {
     pub out: OutputArgs,
 
     /// Zstandard compression level (signed, negative levels allowed). Defaults to 22 (archive quality). Lower values trade ratio for speed; Dolphin's documented suggestion is 5
-    #[arg(long, short = 'l', value_parser = clap::value_parser!(i32).range(-22..=22))]
+    #[arg(
+        long,
+        short = 'l',
+        allow_hyphen_values = true,
+        value_parser = clap::value_parser!(i32).range(-22..=22)
+    )]
     pub level: Option<i32>,
 
     /// Chunk size in bytes. Must be a power of two between 32 KiB and 2 MiB. Defaults to 128 KiB (matches Dolphin's RVZ default)
@@ -155,16 +175,130 @@ pub struct CompressDiscCommand {
 
     #[command(flatten)]
     pub batch: BatchArgs,
+
+    #[command(flatten)]
+    pub source: SourceArgs,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
 }
 
-/// Decompress an RVZ Wii disc image back to ISO or WBFS
+/// Convert a Wii CDN title to an installable .wad
 #[derive(Parser, Debug, Clone, Eq, PartialEq)]
 #[command(
-    long_about = "Decompress an RVZ Wii disc image back to ISO or WBFS\n\nThe output format follows the output file extension: a .wbfs path writes a scrubbed WBFS container streamed directly from the RVZ, anything else writes a raw .iso. Defaults to .iso.",
+    long_about = "Convert a Wii CDN title to an installable .wad\n\nThe input is a folder holding the title's TMD (tmd or tmd.<N>), an optional ticket (cetk or cetk.<N>) and its encrypted contents, or a zip, 7z, tar, or rar archive holding one such title. Every title needs the Wii common key, either embedded in the build or given with --keys. A title without a cetk gets a generated, fakesigned ticket.",
+    after_long_help = "EXAMPLES:\n  Single folder:   rom-converto rvl cdn-to-wad ./cdn-content\n  Explicit output: rom-converto rvl cdn-to-wad ./cdn-content game.wad\n  Archive:         rom-converto rvl cdn-to-wad ./game.zip\n  Whole folder:    rom-converto rvl cdn-to-wad -R ./cdn-dumps --output-dir ./wad\n"
+)]
+pub struct CdnToWadCommand {
+    /// Path to the CDN title folder, or a zip, 7z, tar, or rar archive holding one CDN title
+    #[arg(value_name = "CDN_DIR")]
+    pub cdn_dir: PathBuf,
+
+    /// Output .wad file path, defaults to the folder or archive name with .wad extension
+    #[arg(value_name = "OUTPUT")]
+    pub output: Option<PathBuf>,
+
+    /// Output .wad file path, defaults to the folder or archive name with .wad extension
+    #[arg(
+        short = 'o',
+        long = "output",
+        value_name = "OUTPUT",
+        conflicts_with = "output"
+    )]
+    pub output_flag: Option<PathBuf>,
+
+    /// Write output into this directory using the derived filename. Created if missing. Works with --recursive
+    #[arg(long = "output-dir", value_name = "DIR", conflicts_with_all = ["output", "output_flag"])]
+    pub output_dir: Option<PathBuf>,
+
+    /// Clean up after conversion by removing the original CDN files. A folder or archive is removed only when it holds nothing but the title; a multi-volume rar set is always kept
+    #[arg(long, short = 'C', default_value = "false")]
+    pub cleanup: bool,
+
+    /// Convert each title folder and each CDN title archive (zip, 7z, tar, rar) directly inside CDN_DIR to its own .wad file
+    #[arg(long, short = 'R', default_value = "false")]
+    pub recursive: bool,
+
+    #[command(flatten)]
+    pub conflict: ConflictArgs,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
+}
+
+/// Convert a Wii disc image to ISO, WBFS, GCZ, WIA, or RVZ
+#[derive(Parser, Debug, Clone, Eq, PartialEq)]
+#[command(
+    long_about = "Convert a Wii disc image to ISO, WBFS, GCZ, WIA, or RVZ\n\nSupported input: .iso, .wbfs, .rvz, .gcz, .wia, .nkit.iso, and .nkit.gcz. Output defaults to the input path with the target extension; the .nkit suffix is removed. The default target is ISO. Plain inputs already in the target format are skipped unless an output or encoding option is set.",
+    after_long_help = "EXAMPLES:\n  Restore ISO:     rom-converto rvl convert game.wia\n  Write WBFS:      rom-converto rvl convert game.rvz --format wbfs\n  Compress WIA:    rom-converto rvl convert game.iso --format wia --compression lzma2\n  Whole directory: rom-converto rvl convert -R ./roms --format rvz --output-dir ./rvz\n"
+)]
+pub struct ConvertDiscCommand {
+    /// Input disc image path, or a directory with --recursive
+    #[arg(value_name = "INPUT")]
+    pub input: PathBuf,
+
+    /// Output path (ignored with --recursive)
+    #[arg(value_name = "OUTPUT")]
+    pub output: Option<PathBuf>,
+
+    /// Output path (ignored with --recursive)
+    #[arg(
+        short = 'o',
+        long = "output",
+        value_name = "OUTPUT",
+        conflicts_with = "output"
+    )]
+    pub output_flag: Option<PathBuf>,
+
+    /// Target format (defaults to iso)
+    #[arg(long, value_parser = ["iso", "wbfs", "gcz", "wia", "rvz"])]
+    pub format: Option<String>,
+
+    /// RVZ Zstandard level (-22 through 22, default 22), or WIA level (default 6)
+    #[arg(long, short = 'l', allow_hyphen_values = true)]
+    pub level: Option<i32>,
+
+    /// RVZ chunk size in bytes, power of two between 32 KiB and 2 MiB (defaults to 128 KiB)
+    #[arg(long)]
+    pub chunk_size: Option<u32>,
+
+    /// GCZ block size in bytes, power of two between 32 KiB and 2 MiB (defaults to 128 KiB)
+    #[arg(long)]
+    pub block_size: Option<u32>,
+
+    /// WIA codec (defaults to lzma2); WIA always uses 2 MiB chunks
+    #[arg(long, value_parser = ["none", "bzip2", "lzma", "lzma2"])]
+    pub compression: Option<String>,
+
+    /// Skip the integrity pass on GCZ, WIA, and NKit inputs
+    #[arg(long)]
+    pub skip_verify: bool,
+
+    #[command(flatten)]
+    pub out: OutputArgs,
+
+    #[command(flatten)]
+    pub conflict: ConflictArgs,
+
+    /// Convert every .iso, .wbfs, .rvz, .gcz and .wia found in the INPUT directory and its subdirectories
+    #[arg(long, short = 'R')]
+    pub recursive: bool,
+
+    #[command(flatten)]
+    pub batch: BatchArgs,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
+}
+
+/// Decompress a Wii disc image to ISO or WBFS
+#[derive(Parser, Debug, Clone, Eq, PartialEq)]
+#[command(
+    long_about = "Decompress an RVZ, GCZ, WIA, WBFS, or NKit Wii disc image to ISO or WBFS\n\nA .wbfs output path writes a scrubbed WBFS container; otherwise output is a raw ISO. Defaults to .iso, removing the .nkit suffix.",
     after_long_help = "EXAMPLES:\n  Single file:     rom-converto rvl decompress game.rvz\n  Explicit output: rom-converto rvl decompress game.rvz game.wbfs\n  Whole directory: rom-converto rvl decompress -R ./rvz --output-dir ./roms\n"
 )]
 pub struct DecompressDiscCommand {
-    /// Input RVZ file path, or a directory with --recursive
+    /// Input disc image path (.rvz, .gcz, .wia, .wbfs, .nkit.iso, .nkit.gcz), or a directory with --recursive
     #[arg(value_name = "INPUT")]
     pub input: PathBuf,
 
@@ -184,15 +318,25 @@ pub struct DecompressDiscCommand {
     #[command(flatten)]
     pub out: OutputArgs,
 
+    /// Skip the integrity pass on GCZ, WIA, and NKit inputs
+    #[arg(long)]
+    pub skip_verify: bool,
+
     #[command(flatten)]
     pub conflict: ConflictArgs,
 
-    /// Decompress every .rvz found in the INPUT directory and its subdirectories
+    /// Decompress every .rvz, .gcz, .wia and .wbfs found in the INPUT directory and its subdirectories
     #[arg(long, short = 'R', default_value_t = false)]
     pub recursive: bool,
 
     #[command(flatten)]
     pub batch: BatchArgs,
+
+    #[command(flatten)]
+    pub source: SourceArgs,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
 }
 
 /// Runs one `rvl` subcommand.
@@ -219,6 +363,78 @@ pub async fn run(command: RvlCommands, ctx: DispatchCtx<'_>) -> Result<()> {
         dry_run,
     };
     match command {
+        RvlCommands::CdnToWad(cmd) => {
+            let eff = &effective.rvl;
+            require_input(&cmd.cdn_dir, cmd.recursive)?;
+            let mut options = RunOptions::from(batch::Common {
+                recursive: cmd.recursive,
+                output_dir: cmd.output_dir,
+                output_template: None,
+                max_depth: None,
+                report: None,
+                policy: resolve_policy(
+                    cmd.conflict.on_conflict,
+                    cmd.conflict.force,
+                    config::policy_fallback(&eff.on_conflict)?,
+                ),
+                skip_space_check,
+            });
+            options.cleanup = Some(cmd.cleanup);
+            options.keys = cmd.keys.keys;
+            batch::run(
+                &run,
+                "rvl.cdn_to_wad",
+                cmd.cdn_dir,
+                cmd.output_flag.or(cmd.output),
+                options,
+            )
+            .await?;
+        }
+        RvlCommands::Convert(cmd) => {
+            let eff = &effective.rvl;
+            require_input(&cmd.input, cmd.recursive)?;
+            let output = cmd.output_flag.or(cmd.output);
+            let format = cmd
+                .format
+                .as_deref()
+                .and_then(|format| format.parse().ok())
+                .or_else(|| output.as_deref().and_then(DiscFormat::from_extension))
+                .unwrap_or(DiscFormat::Iso);
+            let mut options = RunOptions::from(batch::Common {
+                recursive: cmd.recursive,
+                output_dir: cmd.out.output_dir.or_else(|| eff.output_dir.clone()),
+                output_template: cmd.out.output_template,
+                max_depth: cmd.batch.max_depth,
+                report: cmd.batch.report.or_else(|| eff.report.clone()),
+                policy: resolve_policy(
+                    cmd.conflict.on_conflict,
+                    cmd.conflict.force,
+                    config::policy_fallback(&eff.on_conflict)?,
+                ),
+                skip_space_check,
+            });
+            options.format = cmd.format;
+            options.level = if format == DiscFormat::Rvz {
+                cmd.level.or(eff.level)
+            } else {
+                cmd.level
+            };
+            options.chunk_size = cmd.chunk_size.or(eff.chunk_size);
+            options.block_size = cmd.block_size;
+            options.compression = cmd.compression;
+            options.skip_verify = Some(cmd.skip_verify);
+            if format == DiscFormat::Rvz
+                && let Some(msg) = oversized_rvz_chunk(
+                    options
+                        .chunk_size
+                        .unwrap_or(RvzCompressOptions::default().chunk_size),
+                )
+            {
+                log::warn!("{msg}");
+            }
+            options.keys = cmd.keys.keys;
+            batch::run(&run, "rvl.convert", cmd.input, output, options).await?;
+        }
         RvlCommands::Compress(cmd) => {
             let eff = &effective.rvl;
             require_input(&cmd.input, cmd.recursive)?;
@@ -248,6 +464,8 @@ pub async fn run(command: RvlCommands, ctx: DispatchCtx<'_>) -> Result<()> {
             });
             options.level = Some(level);
             options.chunk_size = Some(chunk_size);
+            cmd.source.apply(&mut options);
+            options.keys = cmd.keys.keys;
             batch::run(
                 &run,
                 "rvl.compress",
@@ -280,6 +498,7 @@ pub async fn run(command: RvlCommands, ctx: DispatchCtx<'_>) -> Result<()> {
             options.chunk_size = Some(opts.chunk_size);
             options.skip_verify = Some(cmd.skip_verify);
             options.deep = Some(cmd.deep);
+            options.keys = cmd.keys.keys;
             batch::run(
                 &run,
                 "rvl.migrate",
@@ -292,7 +511,7 @@ pub async fn run(command: RvlCommands, ctx: DispatchCtx<'_>) -> Result<()> {
         RvlCommands::Decompress(cmd) => {
             let eff = &effective.rvl;
             require_input(&cmd.input, cmd.recursive)?;
-            let options = RunOptions::from(batch::Common {
+            let mut options = RunOptions::from(batch::Common {
                 recursive: cmd.recursive,
                 output_dir: cmd.out.output_dir.or_else(|| eff.output_dir.clone()),
                 output_template: cmd.out.output_template,
@@ -305,6 +524,9 @@ pub async fn run(command: RvlCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 ),
                 skip_space_check,
             });
+            options.skip_verify = Some(cmd.skip_verify);
+            cmd.source.apply(&mut options);
+            options.keys = cmd.keys.keys;
             batch::run(
                 &run,
                 "rvl.decompress",
@@ -321,6 +543,7 @@ pub async fn run(command: RvlCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                     &progress,
                     &total_progress,
                     &cmd.input,
+                    cmd.keys.keys.as_deref(),
                     cmd.full,
                     cmd.max_depth,
                     &cancel,
@@ -328,9 +551,15 @@ pub async fn run(command: RvlCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 .await?
             } else {
                 ensure_input_exists(&cmd.input)?;
+                prepare(
+                    cmd.keys.keys.as_deref(),
+                    Some(&cmd.input),
+                    Some(Console::Wii),
+                )?;
                 let resolved = rom_converto_lib::util::resolve_input(
                     &cmd.input,
                     &["iso", "wbfs", "gcz", "wia", "rvz"],
+                    &cancel,
                 )?;
                 let input = resolved.path();
                 verify_gate(input, ALL_MIGRATE_FORMATS)?;
@@ -377,12 +606,8 @@ pub async fn run(command: RvlCommands, ctx: DispatchCtx<'_>) -> Result<()> {
             }
         }
         RvlCommands::Info(cmd) => {
-            if cmd.keys.is_some() {
-                anyhow::bail!("--keys is only supported by nx, wup, and ps3 info");
-            }
-            let input = require_info_input(&cmd.input)?;
-            ensure_input_exists(input)?;
-            let resolved = rom_converto_lib::util::resolve_input(input, ALL_IMAGE_EXTS)?;
+            let input = cmd.prepared_input(Some(Console::Wii))?;
+            let resolved = rom_converto_lib::util::resolve_input(input, ALL_IMAGE_EXTS, &cancel)?;
             let info = rom_converto_lib::nintendo::rvl::info::read_info(resolved.path())?;
             if let Some(dir) = &cmd.save_icon {
                 save_rvl_image(&info, dir)?;
@@ -396,6 +621,8 @@ pub async fn run(command: RvlCommands, ctx: DispatchCtx<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::commands::ConflictPolicyArg;
 
     #[derive(Parser, Debug)]
     struct Harness {
@@ -438,6 +665,40 @@ mod tests {
         let result =
             Harness::try_parse_from(["bin", "migrate", "game.wia", "pos.rvz", "-o", "flag.rvz"]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn compress_and_migrate_accept_levels_in_range() {
+        let cases: [(&[&str], i32); 5] = [
+            (&["-l", "-5"], -5),
+            (&["--level", "-5"], -5),
+            (&["-l=-5"], -5),
+            (&["-l=-22"], -22),
+            (&["-l", "22"], 22),
+        ];
+        for (level, expected) in cases {
+            let h = Harness::parse_from([&["bin", "compress", "game.iso"][..], level].concat());
+            let RvlCommands::Compress(c) = h.cmd else {
+                panic!("expected Compress");
+            };
+            assert_eq!(c.level, Some(expected));
+            let h = Harness::parse_from([&["bin", "migrate", "game.wia"][..], level].concat());
+            let RvlCommands::Migrate(c) = h.cmd else {
+                panic!("expected Migrate");
+            };
+            assert_eq!(c.level, Some(expected));
+        }
+    }
+
+    #[test]
+    fn compress_and_migrate_reject_level_out_of_range() {
+        for sub in ["compress", "migrate"] {
+            for level in ["-23", "23"] {
+                let err =
+                    Harness::try_parse_from(["bin", sub, "game.iso", "-l", level]).unwrap_err();
+                assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+            }
+        }
     }
 
     #[test]
@@ -484,5 +745,56 @@ mod tests {
             panic!("expected Compress");
         };
         assert!(c.conflict.on_conflict.is_none());
+    }
+
+    #[test]
+    fn parses_cdn_to_wad_recursive_on_conflict() {
+        let h = Harness::parse_from(["bin", "cdn-to-wad", "-R", "./cdn", "--on-conflict", "skip"]);
+        let RvlCommands::CdnToWad(c) = h.cmd else {
+            panic!("expected CdnToWad");
+        };
+        assert_eq!(c.cdn_dir, PathBuf::from("./cdn"));
+        assert!(c.recursive);
+        assert!(!c.cleanup);
+        assert_eq!(c.conflict.on_conflict, Some(ConflictPolicyArg::Skip));
+    }
+
+    #[test]
+    fn parses_cdn_to_wad_cleanup_and_output_dir() {
+        let h = Harness::parse_from(["bin", "cdn-to-wad", "-C", "--output-dir", "out", "game.zip"]);
+        let RvlCommands::CdnToWad(c) = h.cmd else {
+            panic!("expected CdnToWad");
+        };
+        assert!(c.cleanup);
+        assert!(!c.recursive);
+        assert_eq!(c.output_dir, Some(PathBuf::from("out")));
+    }
+
+    #[test]
+    fn cdn_to_wad_force_conflicts_with_on_conflict() {
+        let h = Harness::parse_from(["bin", "cdn-to-wad", "game.zip", "-f"]);
+        let RvlCommands::CdnToWad(c) = h.cmd else {
+            panic!("expected CdnToWad");
+        };
+        assert!(c.conflict.force);
+
+        let result = Harness::try_parse_from([
+            "bin",
+            "cdn-to-wad",
+            "game.zip",
+            "-f",
+            "--on-conflict",
+            "skip",
+        ]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn parses_cdn_to_wad_keys() {
+        let h = Harness::parse_from(["bin", "cdn-to-wad", "game.zip", "--keys", "wii.keys"]);
+        let RvlCommands::CdnToWad(c) = h.cmd else {
+            panic!("expected CdnToWad");
+        };
+        assert_eq!(c.keys.keys, Some(PathBuf::from("wii.keys")));
     }
 }

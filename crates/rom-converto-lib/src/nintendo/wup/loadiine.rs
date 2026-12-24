@@ -27,7 +27,7 @@ use crate::zar::ZarWriter;
 
 /// Top-level subdirectories a loadiine title is allowed to contain.
 /// Anything else at the root is silently ignored by the walker.
-const ALLOWED_TOP_LEVEL: &[&str] = &["meta", "code", "content"];
+pub(crate) const ALLOWED_TOP_LEVEL: &[&str] = &["meta", "code", "content"];
 
 /// Parsed metadata for a loadiine-shaped title directory, as
 /// returned by [`detect_loadiine_title`].
@@ -188,7 +188,7 @@ mod tests {
     use std::fs;
 
     const MINIMAL_APP_XML: &[u8] =
-        b"<app><title_id>0005000E10102000</title_id><title_version>32</title_version></app>";
+        b"<app><title_id>0005000E10102000</title_id><title_version type=\"hexBinary\" length=\"2\">0020</title_version></app>";
 
     /// Build the bare minimum of a loadiine title: the three required
     /// XML files. Caller adds any other files they want on top.

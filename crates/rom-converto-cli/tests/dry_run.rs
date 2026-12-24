@@ -3,7 +3,9 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_rom-converto"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rom-converto"));
+    cmd.env("ROM_CONVERTO_NO_UPDATE_CHECK", "1");
+    cmd
 }
 
 fn combined(output: &Output) -> String {

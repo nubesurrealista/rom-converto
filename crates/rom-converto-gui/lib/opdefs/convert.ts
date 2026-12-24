@@ -1,5 +1,6 @@
 import {
 	commonOptions,
+	deleteSourceField,
 	directoryConflict,
 	directoryOutputRows,
 	recursiveFields,
@@ -7,6 +8,7 @@ import {
 	runnerDerivedOutput,
 	templateIsActive,
 	type OpDef,
+	type OpStore,
 } from "./types";
 import {
 	CHD_CODEC_OPTIONS,
@@ -22,9 +24,12 @@ import { useChdToCsoStore } from "~/stores/chd-to-cso";
 import { useCueConvertStore } from "~/stores/cue-convert";
 import { useXboxConvertStore } from "~/stores/xbox-convert";
 import { usePspToIsoStore } from "~/stores/psp-to-iso";
+import { usePsxToPbpStore } from "~/stores/psx-to-pbp";
 import { useXenonConvertStore } from "~/stores/xenon-convert";
 import { useWupConvertStore } from "~/stores/wup-convert";
-import { basename, deriveConvertedPath, deriveChdPath, deriveCsoPath, deriveDiscIsoPath, deriveGodDir, deriveWupDiscPath, deriveXisoPath, hasArchiveExt, withOutputDir } from "~/composables/useDerivedPath";
+import { useDolConvertStore } from "~/stores/dol-convert";
+import { useRvlConvertStore } from "~/stores/rvl-convert";
+import { basename, deriveConvertedPath, deriveChdPath, deriveCsoPath, deriveDiscPath, deriveDiscIsoPath, deriveGodDir, derivePbpDir, deriveWupDiscPath, deriveXisoPath, hasArchiveExt, withOutputDir } from "~/composables/useDerivedPath";
 
 const ARCHIVE_EXTS = ["zip", "7z", "rar", "tar", "tgz", "gz"];
 
@@ -46,7 +51,7 @@ function templateOutputRows(): OpDef["outputRows"] {
 			placeholder: "None",
 			set: (s, v) => { s.outputTemplate = v; },
 			tooltip:
-				"Optional filename pattern built from tokens like {title}, {titleId}, {region}, {console}, {serial}, {ext}, and {basename}. Values come from the file's extracted metadata; a token that can't be resolved falls back to the input's plain filename. Combined with the output directory above.",
+				"Optional filename pattern built from tokens like {title}, {titleId}, {region}, {console}, {serial}, {version}, {displayVersion}, {contentType}, {baseTitleId}, {disc}, {contentId}, {ext}, and {basename}. Values come from the file's extracted metadata; a token that can't be resolved falls back to the input's plain filename. Combined with the output directory above.",
 		},
 	];
 }
@@ -148,6 +153,7 @@ const wup: OpDef = {
 				"WUD → WUX packs the disc image into a WUX that stores each unique 32 KiB sector once. WUX → WUD unpacks it back to the raw image. For a split dump, keep every game_partN.wud next to game_part1.wud: only game_part1.wud converts and the other parts are skipped.",
 		},
 		...recursiveFields(),
+		deleteSourceField(true),
 	],
 	outputRows: templateOutputRowsWithReport(),
 	showVerify: true,
@@ -166,13 +172,128 @@ const wup: OpDef = {
 			templateIsActive(store)
 				? null
 				: withOutputDir(deriveWupDiscPath(item.path, store.direction), store.outputDir || ""),
-			commonOptions(store),
+			commonOptions(store, true),
 			false,
 			taskId,
 			store.reportFile || null,
 		),
 	chips: (store) => (store.direction === "wud" ? "wux → wud" : "wud → wux"),
 };
+
+function discConvert(console: "dol" | "rvl"): OpDef {
+	const wii = console === "rvl";
+	const formats = wii ? ["iso", "wbfs", "gcz", "wia", "rvz"] : ["iso", "gcz", "rvz"];
+	const acceptedExts = wii ? ["iso", "wbfs", "rvz", "gcz", "wia"] : ["iso", "gcm", "rvz", "gcz"];
+	return {
+		op: "convert",
+		console,
+		opLabel: "Convert",
+		storeId: `${console}-convert`,
+		useStore: wii ? useRvlConvertStore : useDolConvertStore,
+		command: "cmd_run",
+		resultKind: "convert",
+		title: wii ? "Convert Wii discs" : "Convert GameCube discs",
+		subtitle: "Convert a disc image to the selected format, restoring omitted data from NKit inputs.",
+		dropText: `Drop ${acceptedExts.map((ext) => `.${ext}`).join(", ")} files or folders`,
+		acceptedExts: [...acceptedExts, ...ARCHIVE_EXTS],
+		browseFilters: [{ name: wii ? "Wii discs" : "GameCube discs", extensions: acceptedExts }],
+		fields: [
+			{
+				kind: "segmented",
+				key: "format",
+				label: "Format",
+				options: formats.map((value) => ({ label: value.toUpperCase(), value })),
+				onSet: (store) => { store.level = null; },
+				tooltip: "The target disc format. Inputs already in this format are skipped.",
+			},
+			...(wii ? [{
+				kind: "select" as const,
+				key: "compression",
+				label: "Compression",
+				section: "Conversion",
+				options: [
+					{ label: "LZMA2 (default)", value: "" },
+					{ label: "None", value: "none" },
+					{ label: "bzip2", value: "bzip2" },
+					{ label: "LZMA", value: "lzma" },
+					{ label: "LZMA2", value: "lzma2" },
+				],
+				visible: (s: OpStore) => s.format === "wia",
+				tooltip: "WIA compression method. LZMA2 is the default; WIA always uses 2 MiB chunks.",
+			}] : []),
+			{
+				kind: "number",
+				key: "level",
+				label: "Level",
+				section: "Conversion",
+				placeholder: "22",
+				visible: (s) => s.format === "rvz",
+				tooltip: "Zstandard compression level. Leave empty to use the configured value or the default of 22.",
+			},
+			...(wii ? [{
+				kind: "number" as const,
+				key: "level",
+				label: "Level",
+				section: "Conversion",
+				placeholder: "6",
+				visible: (s: OpStore) => s.format === "wia",
+				tooltip: "WIA level: 0 through 9 for LZMA/LZMA2, or 1 through 9 for bzip2. None ignores level. Leave empty for the default of 6.",
+			}] : []),
+			{
+				kind: "number",
+				key: "chunkSize",
+				label: "Chunk size",
+				section: "Conversion",
+				placeholder: "131072",
+				visible: (s) => s.format === "rvz",
+				tooltip: "RVZ chunk size in bytes, a power of two from 32768 through 2097152. Defaults to 131072.",
+			},
+			{
+				kind: "number",
+				key: "blockSize",
+				label: "Block size",
+				section: "Conversion",
+				placeholder: "131072",
+				visible: (s) => s.format === "gcz",
+				tooltip: "GCZ block size in bytes, a power of two from 32768 through 2097152. Defaults to 131072.",
+			},
+			{
+				kind: "toggle",
+				key: "skipVerify",
+				label: "Skip verify",
+				section: "Conversion",
+				tooltip: "Skip the integrity check before converting GCZ, WIA, or NKit input.",
+			},
+			...recursiveFields(),
+		],
+		note: "Inputs already in the selected format are skipped. NKit inputs rebuild omitted data; NKit output is not supported.",
+		outputRows: templateOutputRowsWithReport(),
+		actionNote: "Jobs start automatically. Parameters lock once queued.",
+		deriveOutput: (input, store) => deriveDiscPath(input, store.format),
+		buildArgs: (store, item, taskId) => {
+			const derived = runnerDerivedOutput(store, item.path, (input) => deriveDiscPath(input, store.format));
+			return runArgs(
+				`${console}.convert`,
+				item.path,
+				derived.output,
+				{
+					format: store.format,
+					...((store.format === "rvz" || store.format === "wia") && store.level != null ? { level: store.level } : {}),
+					...(store.format === "rvz" && store.chunkSize != null ? { chunk_size: store.chunkSize } : {}),
+					...(store.format === "gcz" && store.blockSize != null ? { block_size: store.blockSize } : {}),
+					...(store.format === "wia" && store.compression ? { compression: store.compression } : {}),
+					...(store.skipVerify ? { skip_verify: true } : {}),
+					...derived.options,
+					...commonOptions(store),
+				},
+				false,
+				taskId,
+				store.reportFile || null,
+			);
+		},
+		chips: (store) => store.format,
+	};
+}
 
 const cso: OpDef = {
 	op: "convert",
@@ -385,6 +506,7 @@ const chdMigrate: OpDef = {
 				"How hard each selected codec works to compress. Higher is smaller but slower, and only applies to the codecs chosen above.",
 		},
 		...recursiveFields(),
+		deleteSourceField(),
 	],
 	note: "A CHD that is already version 5 is rejected: there is nothing to migrate.",
 	outputRows: [
@@ -462,7 +584,7 @@ const cue: OpDef = {
 		},
 		...recursiveFields(),
 	],
-	note: "Audio tracks are skipped; only the data track is converted.",
+	note: "Audio tracks are skipped; only the data track is converted. Mode 2 Form 2 sectors (PlayStation XA audio and video) keep only their first 2048 bytes; compress a 2352-byte CUE to CHD to keep them.",
 	outputRows: [
 		{
 			kind: "directory",
@@ -515,6 +637,7 @@ const xbox: OpDef = {
 				"Patches the XDK media-type check in every .xbe so the image boots on BIOSes that need it. Inert on files that do not, so leaving it on is safe.",
 		},
 		...recursiveFields(),
+		deleteSourceField(true),
 	],
 	note: "The media patch is inert on .xbe files that don't need it, so leaving it on is safe by default.",
 	outputRows: templateOutputRowsWithReport(),
@@ -527,7 +650,7 @@ const xbox: OpDef = {
 			"xbox.convert",
 			item.path,
 			templateIsActive(store) ? null : withOutputDir(deriveXisoPath(item.path), store.outputDir || ""),
-			{ media_patch: store.mediaPatch, ...commonOptions(store) },
+			{ media_patch: store.mediaPatch, ...commonOptions(store, true) },
 			false,
 			taskId,
 			store.reportFile || null,
@@ -567,6 +690,125 @@ const psp: OpDef = {
 			store.reportFile || null,
 		),
 	chips: () => "",
+};
+
+const IMAGE_FILTERS = [{ name: "PNG or JPEG", extensions: ["png", "jpg", "jpeg"] }];
+
+const psx: OpDef = {
+	op: "convert",
+	console: "psx",
+	opLabel: "Convert",
+	storeId: "psx-to-pbp",
+	useStore: usePsxToPbpStore,
+	command: "cmd_run",
+	resultKind: "convert",
+	title: "Convert PS1 disc → EBOOT.PBP",
+	subtitle: "Builds the EBOOT.PBP the PSP's built-in PS1 emulator runs on custom firmware, one game folder each.",
+	dropText: "Drop a .cue, CD .chd, or .m3u playlist",
+	acceptedExts: ["cue", "chd", "m3u", ...ARCHIVE_EXTS],
+	scanFolders: false,
+	browseFilters: [{ name: "PS1 disc", extensions: ["cue", "chd", "m3u"] }],
+	fields: [
+		{
+			kind: "segmented",
+			key: "compression",
+			label: "Compression",
+			options: [
+				{ label: "Deflate", value: "deflate" },
+				{ label: "Stored", value: "stored" },
+			],
+			tooltip:
+				"Deflate writes a smaller EBOOT. Stored keeps every sector unchanged, so the EBOOT is about the size of the disc image.",
+		},
+		{
+			kind: "text",
+			key: "title",
+			label: "Title (optional)",
+			placeholder: "File name",
+			tooltip: "Name the XMB shows. Leave empty to use the input file name.",
+		},
+		{
+			kind: "text",
+			key: "discId",
+			label: "Disc ID (optional)",
+			placeholder: "From SYSTEM.CNF",
+			tooltip:
+				"Four letters and five digits, such as SLUS-99999. Needed only for a disc whose SYSTEM.CNF names no ID. The PSP names the game's save folder after it.",
+		},
+		{
+			kind: "file",
+			key: "splash",
+			label: "Boot image",
+			section: "Images",
+			filters: IMAGE_FILTERS,
+			display: (s) => (s.splash ? basename(s.splash) : ""),
+			placeholder: "Built-in",
+			tooltip: "PNG or JPEG shown while the game starts, fitted to 480 by 272 pixels.",
+		},
+		{
+			kind: "file",
+			key: "icon0",
+			label: "Icon",
+			section: "Images",
+			filters: IMAGE_FILTERS,
+			display: (s) => (s.icon0 ? basename(s.icon0) : ""),
+			placeholder: "None",
+			tooltip:
+				"PNG or JPEG the XMB shows as the game's icon, such as its cover, fitted to 144 by 80 pixels.",
+		},
+		{
+			kind: "file",
+			key: "pic1",
+			label: "Background",
+			section: "Images",
+			filters: IMAGE_FILTERS,
+			display: (s) => (s.pic1 ? basename(s.pic1) : ""),
+			placeholder: "None",
+			tooltip: "PNG or JPEG the XMB shows behind the game's entry, fitted to 480 by 272 pixels.",
+		},
+	],
+	note:
+		"A playlist without in-game disc switching becomes one EBOOT per disc that share a memory card: save before a disc change, then start the next disc's EBOOT.",
+	outputRows: [
+		...directoryOutputRows(
+			"Where the game folders are written, such as PSP/GAME on the Memory Stick. Leave empty to create a <name>_psp folder next to the input file, to copy into PSP/GAME.",
+			"<name>_psp",
+		),
+		{
+			kind: "report",
+			label: "Run report",
+			display: (s) => (s.reportFile ? basename(s.reportFile) : ""),
+			placeholder: "None",
+			set: (s, v) => { s.reportFile = v; },
+			tooltip:
+				"Saves a summary of the run to this file when set. The format is chosen from the file extension (csv, json, html, or htm); any other extension defaults to json.",
+		},
+	],
+	renameDisabled: true,
+	actionNote: "Jobs start automatically. Parameters lock once queued.",
+	// A picked folder takes the game folders directly, as a folder OUTPUT
+	// does in the CLI, so PSP/GAME works without nesting.
+	deriveOutput: (input, store) => store.outputDir || derivePbpDir(input),
+	buildArgs: (store, item, taskId) =>
+		runArgs(
+			"psx.to_pbp",
+			item.path,
+			store.outputDir || derivePbpDir(item.path),
+			{
+				compression: store.compression,
+				title: store.title || null,
+				disc_id: store.discId || null,
+				splash: store.splash || null,
+				icon0: store.icon0 || null,
+				pic1: store.pic1 || null,
+				on_conflict: directoryConflict(store.onConflict),
+				skip_space_check: store.skipSpaceCheck,
+			},
+			false,
+			taskId,
+			store.reportFile || null,
+		),
+	chips: (store) => (store.compression === "stored" ? "stored" : ""),
 };
 
 const xenon: OpDef = {
@@ -615,4 +857,4 @@ const xenon: OpDef = {
 	chips: (store) => (store.title ? "custom title" : ""),
 };
 
-export const convertOps: OpDef[] = [ctr, wup, cso, chd, chdMigrate, cue, xbox, psp, xenon];
+export const convertOps: OpDef[] = [ctr, discConvert("dol"), discConvert("rvl"), wup, cso, chd, chdMigrate, cue, xbox, psp, psx, xenon];

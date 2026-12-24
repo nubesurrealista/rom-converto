@@ -508,15 +508,7 @@ fn group_range_fits(group_index: u32, n_groups: u32, len: u64) -> bool {
 /// `.nkit.iso`/`.nkit.gcz` double extension so the result is
 /// `name.rvz` rather than `name.nkit.rvz`.
 pub fn derive_rvz_path(input: &Path) -> PathBuf {
-    // Strip NKit's double extension so game.nkit.iso becomes
-    // game.rvz instead of game.nkit.rvz.
-    if let Some(name) = input.file_name().and_then(|n| n.to_str()) {
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".nkit.iso") || lower.ends_with(".nkit.gcz") {
-            return input.with_file_name(format!("{}.rvz", &name[..name.len() - 9]));
-        }
-    }
-    input.with_extension("rvz")
+    super::convert::derive_convert_path(input, super::convert::DiscFormat::Rvz)
 }
 
 /// Derives an output `.iso` path from `input` by replacing its extension.
@@ -716,6 +708,7 @@ mod integration_tests {
         );
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn rvz_to_wbfs_preserves_wii_partition() {
         use crate::nintendo::disc::wbfs::WbfsReader;
@@ -791,6 +784,7 @@ mod integration_tests {
         );
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn wii_partition_round_trips_at_small_chunk_size() {
         use crate::nintendo::rvl::test_fixtures::make_fake_wii_iso_with_partition;
@@ -824,6 +818,7 @@ mod integration_tests {
         );
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn wii_partial_last_cluster_round_trips() {
         use crate::nintendo::rvl::test_fixtures::make_fake_wii_iso_with_partial_partition;
@@ -937,6 +932,7 @@ mod integration_tests {
         }
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn streaming_disc_reader_matches_full_decompress_on_wii_partition() {
         use crate::nintendo::disc::rvz::decompress::RvzDiscReader;
@@ -996,6 +992,7 @@ mod integration_tests {
         }
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn wii_with_real_partition_round_trips() {
         use crate::nintendo::rvl::test_fixtures::make_fake_wii_iso_with_partition;

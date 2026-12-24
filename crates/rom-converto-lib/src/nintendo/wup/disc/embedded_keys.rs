@@ -13,18 +13,23 @@ use std::sync::LazyLock;
 
 use crate::nintendo::wup::disc::disc_key::DiscKey;
 
-/// `NAME<TAB>32-hex-key` per line, sorted by `NAME`. `NAME` is the
-/// redump game name, which is also the disc file's stem.
+/// `NAME = 32-hex-key` per line, sorted by `NAME`. `NAME` is the redump game
+/// name, which is also the disc file's stem. That is the disc key list
+/// format, so the file also works as a `wiiu_disc.keys` list. Empty without
+/// the `embedded-keys` feature, so every lookup misses.
+#[cfg(feature = "embedded-keys")]
 const DB: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../resources/wup_disc_keys.tsv"
+    "/../../resources/wiiu_disc.keys"
 ));
+#[cfg(not(feature = "embedded-keys"))]
+const DB: &str = "";
 
 /// Name (lowercased) to raw 16-byte key.
 static KEYS_BY_NAME: LazyLock<HashMap<String, [u8; 16]>> = LazyLock::new(|| {
     DB.lines()
         .filter_map(|line| {
-            let (name, hex) = line.split_once('\t')?;
+            let (name, hex) = line.split_once(" = ")?;
             let mut key = [0u8; 16];
             hex::decode_to_slice(hex, &mut key).ok()?;
             Some((name.to_ascii_lowercase(), key))
@@ -36,7 +41,7 @@ static KEYS_BY_NAME: LazyLock<HashMap<String, [u8; 16]>> = LazyLock::new(|| {
 static ALL_KEYS: LazyLock<Vec<[u8; 16]>> = LazyLock::new(|| {
     DB.lines()
         .filter_map(|line| {
-            let (_, hex) = line.split_once('\t')?;
+            let (_, hex) = line.split_once(" = ")?;
             let mut key = [0u8; 16];
             hex::decode_to_slice(hex, &mut key).ok()?;
             Some(key)
@@ -61,12 +66,31 @@ pub fn embedded_keys() -> &'static [[u8; 16]] {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "embedded-keys")]
     #[test]
     fn table_parses_to_full_length() {
         assert_eq!(KEYS_BY_NAME.len(), 501);
         assert_eq!(ALL_KEYS.len(), 501);
     }
 
+    #[cfg(feature = "embedded-keys")]
+    #[test]
+    fn table_reads_as_a_disc_key_list() {
+        let list = crate::keys::disc_list::parse_disc_keys(DB.as_bytes());
+
+        assert!(list.skipped_lines.is_empty());
+        assert_eq!(list.entries.len(), ALL_KEYS.len());
+        for entry in &list.entries {
+            let name = entry.label.as_deref().expect("every line is labeled");
+            assert_eq!(
+                KEYS_BY_NAME.get(&name.to_ascii_lowercase()),
+                Some(&entry.key),
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(feature = "embedded-keys")]
     #[test]
     fn known_name_resolves() {
         assert_eq!(

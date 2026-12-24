@@ -2,7 +2,9 @@ use std::fs;
 use std::process::{Command, Output};
 
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_rom-converto"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rom-converto"));
+    cmd.env("ROM_CONVERTO_NO_UPDATE_CHECK", "1");
+    cmd
 }
 
 fn combined(output: &Output) -> String {
@@ -19,6 +21,19 @@ fn capabilities_output_is_json_with_operations_and_info_extensions() {
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(json["runner"]["operations"].is_array(), "{json}");
     assert!(json["info_extensions"].is_array(), "{json}");
+}
+
+#[test]
+fn capabilities_reports_whether_the_build_embeds_keys() {
+    let output = bin().arg("capabilities").output().unwrap();
+
+    assert!(output.status.success(), "{}", combined(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        json["embedded_keys"],
+        serde_json::Value::Bool(cfg!(feature = "embedded-keys")),
+        "{json}"
+    );
 }
 
 #[test]

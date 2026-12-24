@@ -1,8 +1,10 @@
 import { nxKeysColor, nxKeysDisplay } from "./nx-keys";
+import { nxUnpackDef } from "./nx-archive";
 import {
 	NX_KEYS_AUTO,
 	NX_KEYS_TOOLTIP,
 	commonOptions,
+	deleteSourceField,
 	directoryConflict,
 	directoryOutputRows,
 	recursiveFields,
@@ -52,7 +54,7 @@ function outputRows(): OutputRow[] {
 			placeholder: "None",
 			set: (s, v) => { s.outputTemplate = v; },
 			tooltip:
-				"Optional filename pattern built from tokens like {title}, {titleId}, {region}, {console}, {serial}, {ext}, and {basename}. Values come from the file's extracted metadata; a token that can't be resolved falls back to the input's plain filename. Combined with the output directory above.",
+				"Optional filename pattern built from tokens like {title}, {titleId}, {region}, {console}, {serial}, {version}, {displayVersion}, {contentType}, {baseTitleId}, {disc}, {contentId}, {ext}, and {basename}. Values come from the file's extracted metadata; a token that can't be resolved falls back to the input's plain filename. Combined with the output directory above.",
 		},
 	];
 }
@@ -99,6 +101,7 @@ const ctr: OpDef = {
 			tooltip: "Restores a Z3DS compressed CIA, CCI, CXI, or 3DSX file to its original format.",
 		},
 		...recursiveFields(),
+		deleteSourceField(),
 	],
 	note: "Restores the original ROM byte-identically.",
 	outputRows: outputRows(),
@@ -132,11 +135,20 @@ const dol: OpDef = {
 	title: "Decompress / Extract",
 	subtitle: "Restores the raw image from a compressed container.",
 	dropText: "Drop compressed files or folders",
-	acceptedExts: ["rvz", ...ARCHIVE_EXTS],
-	browseFilters: [{ name: "RVZ", extensions: ["rvz"] }],
+	acceptedExts: ["rvz", "gcz", ...ARCHIVE_EXTS],
+	browseFilters: [{ name: "GameCube discs", extensions: ["rvz", "gcz"] }],
 	progressKey: "dol-decompress",
-	fields: recursiveFields(),
-	note: "Output is byte-identical to Dolphin's own decoder.",
+	fields: [
+		{
+			kind: "toggle",
+			key: "skipVerify",
+			label: "Skip verify",
+			tooltip: "Skip the integrity check before converting GCZ or NKit input.",
+		},
+		...recursiveFields(),
+		deleteSourceField(),
+	],
+	note: "RVZ input restores the decoded disc byte-identically. NKit GCZ rebuilds omitted data. Use Convert for NKit ISO input.",
 	outputRows: outputRows(),
 	actionNote: "Extraction never overwrites the compressed source.",
 	deriveOutput: deriveDiscIsoPath,
@@ -145,7 +157,7 @@ const dol: OpDef = {
 			"dol.decompress",
 			item.path,
 			templateIsActive(store) ? null : withOutputDir(deriveDiscIsoPath(item.path), store.outputDir || ""),
-			commonOptions(store),
+			{ ...(store.skipVerify ? { skip_verify: true } : {}), ...commonOptions(store) },
 			false,
 			taskId,
 			store.reportFile || null,
@@ -164,8 +176,8 @@ const rvl: OpDef = {
 	title: "Decompress / Extract",
 	subtitle: "Restores the raw image from a compressed container.",
 	dropText: "Drop compressed files or folders",
-	acceptedExts: ["rvz", ...ARCHIVE_EXTS],
-	browseFilters: [{ name: "RVZ", extensions: ["rvz"] }],
+	acceptedExts: ["rvz", "gcz", "wia", "wbfs", ...ARCHIVE_EXTS],
+	browseFilters: [{ name: "Wii discs", extensions: ["rvz", "gcz", "wia", "wbfs"] }],
 	progressKey: "rvl-decompress",
 	fields: [
 		{
@@ -178,9 +190,16 @@ const rvl: OpDef = {
 			],
 			tooltip: "WBFS is the format Wii disc loaders and USB drives expect; ISO is a plain, unwrapped disc image.",
 		},
+		{
+			kind: "toggle",
+			key: "skipVerify",
+			label: "Skip verify",
+			tooltip: "Skip the integrity check before converting GCZ, WIA, or NKit input.",
+		},
 		...recursiveFields(),
+		deleteSourceField(),
 	],
-	note: "Output is byte-identical to Dolphin's own decoder.",
+	note: "RVZ input restores the decoded disc byte-identically. WBFS and NKit GCZ rebuild omitted data. Use Convert for NKit ISO input.",
 	outputRows: outputRows(),
 	actionNote: "Extraction never overwrites the compressed source.",
 	deriveOutput: (input, store) => deriveDiscPath(input, store.format),
@@ -189,7 +208,7 @@ const rvl: OpDef = {
 			"rvl.decompress",
 			item.path,
 			templateIsActive(store) ? null : withOutputDir(deriveDiscPath(item.path, store.format), store.outputDir || ""),
-			commonOptions(store),
+			{ ...(store.skipVerify ? { skip_verify: true } : {}), ...commonOptions(store) },
 			false,
 			taskId,
 			store.reportFile || null,
@@ -222,6 +241,7 @@ const nx: OpDef = {
 			color: nxKeysColor,
 		},
 		...recursiveFields(),
+		deleteSourceField(),
 	],
 	note: "Output is byte-identical to the original installable NSP / XCI.",
 	outputRows: outputRows(),
@@ -322,6 +342,7 @@ const cso: OpDef = {
 				"Restores a CSO, ZSO, or DAX compressed disc image to a plain ISO. The container type is detected by its contents, not its extension.",
 		},
 		...recursiveFields(),
+		deleteSourceField(),
 	],
 	note: "Container detected by magic, not extension. DAX (PSP legacy) is decode-only.",
 	outputRows: outputRowsWithReport(),
@@ -461,4 +482,4 @@ const vita: OpDef = {
 	chips: () => "",
 };
 
-export const extractOps: OpDef[] = [ctr, dol, rvl, nx, chd, cso, xbox, xenon, psp, vita];
+export const extractOps: OpDef[] = [ctr, dol, rvl, nx, nxUnpackDef("nx"), nxUnpackDef("nx2"), chd, cso, xbox, xenon, psp, vita];

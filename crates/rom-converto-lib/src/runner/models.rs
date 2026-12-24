@@ -80,7 +80,14 @@ impl RunSchemaManifest {
                 report: "path",
                 dat: "bool",
                 move_source: "bool",
+                delete_source: "bool",
+                source_root: "path",
                 playlists: "bool",
+                bundle: "bool",
+                no_trim: "bool",
+                no_migrate: "bool",
+                no_decrypt: "bool",
+                no_compress: "bool",
                 skip_space_check: "bool",
                 verify_after: "bool",
                 quick: "bool",
@@ -156,7 +163,14 @@ pub struct CommonOptionsSchema {
     pub report: &'static str,
     pub dat: &'static str,
     pub move_source: &'static str,
+    pub delete_source: &'static str,
+    pub source_root: &'static str,
     pub playlists: &'static str,
+    pub bundle: &'static str,
+    pub no_trim: &'static str,
+    pub no_migrate: &'static str,
+    pub no_decrypt: &'static str,
+    pub no_compress: &'static str,
     pub skip_space_check: &'static str,
     pub verify_after: &'static str,
     pub quick: &'static str,
@@ -633,6 +647,30 @@ pub struct RunContext {
     /// The archive listing and member pick a recursive walk already made for
     /// this request's input, so the child does not list the archive again.
     pub archive_selection: Option<crate::util::ArchiveSelection>,
+    /// The `delete_source` state a recursive run shares with its children:
+    /// what each may delete, what earlier children already deleted, and the
+    /// folders to prune once the last child ran.
+    pub(crate) release: Option<std::sync::Arc<super::release::ReleaseScope>>,
+    /// Where a `delete_source` run's write leaves its output claim: the
+    /// claim lives until the release decides whether the source went.
+    pub(crate) output_claim:
+        Option<std::sync::Arc<std::sync::Mutex<Option<super::release::OutputClaim>>>>,
+    /// The path keys and seeds are looked up beside when `input` is a temp
+    /// copy of it: the organize unit behind a staged member or patched ROM.
+    pub(crate) key_basis: Option<PathBuf>,
+    /// The key file a `ps3.decrypt` took its disc key from, so its
+    /// `delete_source` release deletes only that sibling. Clones of the
+    /// request share it, so the release reads what the handler wrote.
+    pub(crate) ps3_key_file: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>,
+    /// The warnings about an ignored `keys` file this run already gave, so
+    /// a recursive run warns once for all its children.
+    pub(crate) key_notes: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// The input of a `ctr.cdn_to_cia` run is one 3DS title folder that must
+    /// stay untouched: the TMD and ticket come from its direct children, a
+    /// missing ticket is forged into private scratch, and free space is
+    /// checked first. Organize sets it; the standalone command searches the
+    /// folder as before.
+    pub(crate) cdn_title_folder: bool,
 }
 
 impl std::fmt::Debug for RunContext {
@@ -641,6 +679,12 @@ impl std::fmt::Debug for RunContext {
             .field("hash_cache", &self.hash_cache.is_some())
             .field("default_conflict", &self.default_conflict)
             .field("archive_selection", &self.archive_selection.is_some())
+            .field("release", &self.release.is_some())
+            .field("output_claim", &self.output_claim.is_some())
+            .field("key_basis", &self.key_basis)
+            .field("ps3_key_file", &self.ps3_key_file)
+            .field("key_notes", &self.key_notes)
+            .field("cdn_title_folder", &self.cdn_title_folder)
             .finish()
     }
 }
@@ -661,6 +705,7 @@ pub struct RunOptions {
     pub max_depth: Option<usize>,
     pub report: Option<PathBuf>,
     pub format: Option<String>,
+    pub compression: Option<String>,
     pub block_size: Option<u32>,
     pub hunk_size: Option<u32>,
     pub codecs: Option<Vec<String>>,
@@ -685,6 +730,9 @@ pub struct RunOptions {
     pub keys: Option<PathBuf>,
     pub block_size_exp: Option<u32>,
     pub key: Option<PathBuf>,
+    /// 3DS seed database read instead of searching for `seeddb.bin`; a seed
+    /// it lacks is an error, with no CDN fetch.
+    pub seeddb: Option<PathBuf>,
     pub extensions: Option<String>,
     pub playlist_mode: Option<String>,
     pub api_base: Option<String>,
@@ -701,9 +749,37 @@ pub struct RunOptions {
     pub skip_probe: Option<bool>,
     pub media_patch: Option<bool>,
     pub title: Option<String>,
+    pub disc_id: Option<String>,
+    pub splash: Option<PathBuf>,
+    pub icon0: Option<PathBuf>,
+    pub pic1: Option<PathBuf>,
     pub dat: Option<bool>,
     pub move_source: Option<bool>,
+    /// Deletes each converted input with every file it consists of once its
+    /// output was written (and, with `verify_after`, passed its check), then
+    /// the folders that leaves empty. Only operations whose output replaces
+    /// their input accept it.
+    pub delete_source: Option<bool>,
+    /// The folder a single `delete_source` run was queued from: folder pruning stops there.
+    pub source_root: Option<PathBuf>,
     pub playlists: Option<bool>,
+    pub bundle: Option<bool>,
+    /// Organize copies an Xbox full disc image instead of converting it to
+    /// XISO.
+    pub no_trim: Option<bool>,
+    /// Organize copies a CHD v1-4, GCZ, or WIA instead of migrating it.
+    pub no_migrate: Option<bool>,
+    /// Organize never decrypts: an encrypted 3DS image is compressed as it
+    /// is, a 3DS CDN title becomes an encrypted CIA, an encrypted PS3 ISO or
+    /// a Wii U disc image is copied, and a Wii U CDN title or split WUD set
+    /// is skipped.
+    pub no_decrypt: Option<bool>,
+    /// Organize copies a file in its current format instead of compressing
+    /// it, and a cue or gdi set with its tracks renamed to match the sheet;
+    /// a file inside an archive is extracted and copied uncompressed. An
+    /// encrypted 3DS image is only decrypted, a 3DS CDN title becomes a
+    /// decrypted CIA, and a Wii U CDN title or a split WUD set is skipped.
+    pub no_compress: Option<bool>,
     pub input_exclude: Option<Vec<String>>,
     pub filter_regex: Option<Vec<String>>,
     pub filter_regex_exclude: Option<Vec<String>>,
@@ -728,17 +804,24 @@ pub struct RunOptions {
     pub dir_letter_group: Option<bool>,
     pub multi_disc_dirs: Option<bool>,
     pub zip_format: Option<String>,
+    pub archive_format: Option<String>,
     pub zip_exclude: Option<String>,
     pub link_mode: Option<String>,
     pub symlink_relative: Option<bool>,
     pub remove_headers: Option<Vec<String>>,
     pub trim_add_padding: Option<bool>,
     pub patch: Option<Vec<PathBuf>>,
+    /// The single patch file `patch.apply` applies.
+    pub patch_file: Option<PathBuf>,
     pub patch_only: Option<bool>,
     pub clean: Option<bool>,
     pub clean_exclude: Option<Vec<String>>,
     pub clean_backup: Option<PathBuf>,
     pub move_delete_dirs: Option<String>,
+    /// `nx.extract` writes only the RomFS. Neither this nor `exefs` set writes both.
+    pub romfs: Option<bool>,
+    /// `nx.extract` writes only the ExeFS. Neither this nor `romfs` set writes both.
+    pub exefs: Option<bool>,
 }
 
 /// One Wii U title input: a bare path, or a path with an explicit format

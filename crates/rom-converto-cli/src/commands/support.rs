@@ -21,7 +21,8 @@ use std::time::Instant;
 pub(crate) const ALL_IMAGE_EXTS: &[&str] = &[
     "iso", "gcm", "wbfs", "rvz", "gcz", "wia", "nkit", "chd", "cso", "zso", "dax", "cue", "gdi",
     "cia", "3ds", "cci", "cxi", "3dsx", "zcia", "zcci", "zcxi", "z3dsx", "bcia", "bcci", "bcxi",
-    "nsp", "xci", "nca", "nsz", "xcz", "ncz", "dnsp", "dxci", "wud", "wux", "xiso", "zar",
+    "nsp", "xci", "nca", "nsz", "xcz", "ncz", "dnsp", "dxci", "nup", "nx", "wud", "wux", "xiso",
+    "zar",
 ];
 
 pub(crate) fn hash_single(
@@ -31,6 +32,7 @@ pub(crate) fn hash_single(
     algos: &[HashAlgo],
     report: Option<&Path>,
     cache: Option<&rom_converto_lib::util::HashCache>,
+    cancel: &CancelToken,
 ) -> Result<()> {
     use rom_converto_lib::util::{
         FileStatus, HashReportRecord, ReportFormat, ReportTotals, write_hash_report,
@@ -39,8 +41,8 @@ pub(crate) fn hash_single(
     let started = Instant::now();
     let mut tally = Tally::new();
     let result = match cache {
-        Some(cache) => hash_cached(source, algos, progress, cache, &CancelToken::new()),
-        None => hash_file(source, algos, progress, &CancelToken::new()),
+        Some(cache) => hash_cached(source, algos, progress, cache, cancel),
+        None => hash_file(source, algos, progress, cancel),
     };
     let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
@@ -62,6 +64,9 @@ pub(crate) fn hash_single(
             (record, Ok(d.size_bytes))
         }
         Err(e) => {
+            if cancel.is_cancelled() {
+                return Err(Cancelled.into());
+            }
             log::warn!("Failed to hash {}: {e}", display.display());
             tally.record_failed();
             let record = HashReportRecord {
@@ -115,8 +120,11 @@ pub(crate) fn log_count_summary(count: usize, tally: Tally) {
 pub(crate) async fn resolve_input_off_runtime(
     path: PathBuf,
     exts: &'static [&'static str],
+    cancel: &CancelToken,
 ) -> Result<ResolvedInput> {
-    tokio::task::spawn_blocking(move || rom_converto_lib::util::resolve_input(&path, exts)).await?
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || rom_converto_lib::util::resolve_input(&path, exts, &cancel))
+        .await?
 }
 
 pub(crate) fn print_hash_row(path: &Path, d: &FileDigests, algos: &[HashAlgo]) {
@@ -315,12 +323,9 @@ pub(crate) fn info_for_batch_entry(
     path: &Path,
     opts: &rom_converto_lib::info::InfoOptions,
     save_icon: Option<&Path>,
+    cancel: &CancelToken,
 ) -> Result<rom_converto_lib::info::InfoResult> {
-    let resolved = rom_converto_lib::util::resolve_input(
-        path,
-        rom_converto_lib::info::SUPPORTED_INFO_EXTENSIONS,
-    )?;
-    let info = rom_converto_lib::info::read_info(resolved.path(), opts)?;
+    let info = rom_converto_lib::info::read_input_info(path, opts, cancel)?;
     if let Some(dir) = save_icon {
         save_info_icon(&info, dir)?;
     }
@@ -346,7 +351,8 @@ pub(crate) fn run_info_batch(
                 return Err(Cancelled.into());
             }
             let path_str = path.display().to_string();
-            match info_for_batch_entry(path, opts, save_icon) {
+            match info_for_batch_entry(path, opts, save_icon, cancel) {
+                Err(_) if cancel.is_cancelled() => return Err(Cancelled.into()),
                 Ok(info) => results.push(InfoBatchEntry {
                     path: path_str,
                     ok: true,
@@ -371,7 +377,8 @@ pub(crate) fn run_info_batch(
                 return Err(Cancelled.into());
             }
             println!("==> {}", path.display());
-            match info_for_batch_entry(path, opts, save_icon) {
+            match info_for_batch_entry(path, opts, save_icon, cancel) {
+                Err(_) if cancel.is_cancelled() => return Err(Cancelled.into()),
                 Ok(info) => {
                     if let Err(e) = info_print::print(&info, false) {
                         log::warn!("{}: {}", path.display(), e);
@@ -424,6 +431,20 @@ pub(crate) fn save_info_icon(info: &rom_converto_lib::info::InfoResult, dir: &Pa
         InfoResult::Rvl(i) => save_rvl_image(i, dir),
         InfoResult::Wup(i) => save_wup_image(i, dir),
         InfoResult::Nx(i) => save_nx_icon(i, dir),
+        InfoResult::Nup(i) => save_archive_icon(
+            i.icon.as_ref(),
+            i.packages
+                .iter()
+                .find_map(|p| p.program_id.as_deref().or(p.addon_id.as_deref())),
+            "nup-icon",
+            dir,
+        ),
+        InfoResult::Nxar(i) => save_archive_icon(
+            i.icon.as_ref(),
+            i.apps.first().map(|a| a.id.as_str()),
+            "nx-icon",
+            dir,
+        ),
         InfoResult::Xbox(i) => save_xbox_icon(i, dir),
         InfoResult::Xenon(i) => save_xex_icon(i.xex.as_ref(), dir),
         InfoResult::Psp(i) => save_psp_icon(i, dir),
@@ -436,6 +457,7 @@ pub(crate) fn save_info_icon(info: &rom_converto_lib::info::InfoResult, dir: &Pa
         InfoResult::Ps5Pkg(i) => save_ps5_pkg_icon(i, dir),
         InfoResult::Chd(_)
         | InfoResult::Cso(_)
+        | InfoResult::NxFirmware(_)
         | InfoResult::Psx(_)
         | InfoResult::Retro(_)
         | InfoResult::LaserDisc(_) => {
@@ -523,6 +545,19 @@ pub(crate) fn save_nx_icon(info: &rom_converto_lib::info::NxInfo, dir: &Path) ->
     };
     let id = format!("{:016X}", full.application_title_id);
     save_png(&img.png_bytes, &id, "nx-icon", dir)
+}
+
+fn save_archive_icon(
+    icon: Option<&rom_converto_lib::info::Image>,
+    id: Option<&str>,
+    fallback_stem: &str,
+    dir: &Path,
+) -> Result<()> {
+    let Some(img) = icon else {
+        log::warn!("No icon present; nothing to save");
+        return Ok(());
+    };
+    save_png(&img.png_bytes, id.unwrap_or_default(), fallback_stem, dir)
 }
 
 pub(crate) fn save_rvl_image(info: &rom_converto_lib::info::RvlInfo, dir: &Path) -> Result<()> {
@@ -730,6 +765,21 @@ mod chd_migrate_target_tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn in_place_conflicts_with_delete_source() {
+        let err =
+            MigrateCommand::try_parse_from(["migrate", "--in-place", "--delete-source", "in.chd"])
+                .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn verify_after_requires_delete_source() {
+        let err =
+            MigrateCommand::try_parse_from(["migrate", "--verify-after", "in.chd"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
 }
 
 #[cfg(test)]
@@ -765,5 +815,36 @@ mod chd_codecs_tip_tests {
             part_hash_line(None, 2),
             "RVZ partition table hash: not checked"
         );
+    }
+}
+
+#[cfg(test)]
+mod hash_single_tests {
+    use super::*;
+    use rom_converto_lib::runner::is_cancelled_error;
+    use rom_converto_lib::util::NoProgress;
+
+    #[test]
+    fn a_cancelled_hash_returns_cancelled_and_writes_no_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("game.iso");
+        std::fs::write(&input, [0u8; 16]).unwrap();
+        let report = dir.path().join("hashes.json");
+        let cancel = CancelToken::new();
+        cancel.cancel();
+
+        let err = hash_single(
+            &NoProgress,
+            &input,
+            &input,
+            &[HashAlgo::Crc32],
+            Some(&report),
+            None,
+            &cancel,
+        )
+        .unwrap_err();
+
+        assert!(is_cancelled_error(&err), "{err:#}");
+        assert!(!report.exists());
     }
 }

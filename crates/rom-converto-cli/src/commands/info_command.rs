@@ -1,5 +1,6 @@
 use clap::{ArgGroup, Parser};
-use std::path::PathBuf;
+use rom_converto_lib::keys::console::{Console, prepare, reroute_disc_key};
+use std::path::{Path, PathBuf};
 
 use crate::commands::support::{
     DispatchCtx, collect_info_batch_files, info_for_batch_entry, read_info_paths_file,
@@ -36,17 +37,52 @@ pub struct InfoCommand {
     #[arg(long, value_name = "DIR")]
     pub save_icon: Option<PathBuf>,
 
-    /// Path to prod.keys for Switch, a disc master key file for Wii U .wud/.wux info, or a .dkey file for PS3 info. Other consoles do not use it
+    /// Console key file to use instead of searching for one (prod.keys, aes_keys.txt, bios7.bin, wii.keys, ...). See docs/keys.md
     #[arg(long, value_name = "FILE")]
     pub keys: Option<PathBuf>,
+
+    /// Disc key or disc key list for PS3 and Wii U discs
+    #[arg(long, value_name = "FILE")]
+    pub key: Option<PathBuf>,
+
+    /// 3DS seed database (seeddb.bin) to use instead of searching for one
+    #[arg(long, value_name = "FILE")]
+    pub seeddb: Option<PathBuf>,
+}
+
+impl InfoCommand {
+    /// Returns the single INPUT once it exists.
+    pub(crate) fn checked_input(&self) -> Result<&Path> {
+        let input = require_info_input(&self.input)?;
+        ensure_input_exists(input)?;
+        Ok(input)
+    }
+
+    /// Moves a disc key given as `--keys` to `--key`, as v0.25.0 took it.
+    pub(crate) fn reroute_disc_key(&mut self) {
+        if let Some(note) = reroute_disc_key(&mut self.keys, &mut self.key) {
+            log::warn!("{note}");
+        }
+    }
+
+    /// Returns [`Self::checked_input`] once the console keys of `--keys`
+    /// were read (or searched for beside it) for `console`.
+    pub(crate) fn prepared_input(&self, console: Option<Console>) -> Result<&Path> {
+        let input = self.checked_input()?;
+        prepare(self.keys.as_deref(), Some(input), console)?;
+        Ok(input)
+    }
 }
 
 /// Runs one `info` subcommand.
-pub async fn run(cmd: InfoCommand, ctx: DispatchCtx<'_>) -> Result<()> {
+pub async fn run(mut cmd: InfoCommand, ctx: DispatchCtx<'_>) -> Result<()> {
+    cmd.reroute_disc_key();
     let DispatchCtx { cancel, .. } = ctx;
     let opts = rom_converto_lib::info::InfoOptions {
         keys_path: cmd.keys.clone(),
-        parent_path: None,
+        key: cmd.key.clone(),
+        seeddb: cmd.seeddb.clone(),
+        ..Default::default()
     };
     let batch_paths = if let Some(paths_file) = &cmd.paths_file {
         Some(read_info_paths_file(paths_file)?)
@@ -86,7 +122,7 @@ pub async fn run(cmd: InfoCommand, ctx: DispatchCtx<'_>) -> Result<()> {
         // staged member dir the info read holds never crosses back onto the
         // runtime between steps.
         let info = tokio::task::spawn_blocking(move || {
-            info_for_batch_entry(&input, &opts, save_icon.as_deref())
+            info_for_batch_entry(&input, &opts, save_icon.as_deref(), &cancel)
         })
         .await??;
         info_print::print(&info, cmd.json)?;

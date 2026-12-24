@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+use crate::nintendo::nup::NupError;
+use crate::nintendo::nx::models::npdm::Platform;
 use crate::util::worker_pool::PoolChannelClosed;
 
 /// Errors from parsing, encrypting, compressing, or decompressing
@@ -25,6 +27,9 @@ pub enum NxError {
 
     #[error("malformed line in keys file: {line:?}")]
     KeyfileParse { line: String },
+
+    #[error(transparent)]
+    Keys(#[from] crate::keys::KeysError),
 
     #[error("missing required key {name:?} in keys file")]
     MissingKey { name: String },
@@ -92,8 +97,11 @@ pub enum NxError {
     #[error("container holds a single title, nothing to split")]
     SingleTitle,
 
-    #[error("super-XCI merge requires XCI inputs; {0} is an NSP (use --format nsp)")]
-    XciMergeRequiresXciInputs(PathBuf),
+    #[error(
+        "input {input} has no common ticket or title key for rights ID {rights_id}, which XCI output needs",
+        input = .input.display()
+    )]
+    MergeMissingTitleKey { input: PathBuf, rights_id: String },
 
     #[error("input {input} is missing NCA {nca_id} referenced by its CNMT", input = .input.display())]
     MissingReferencedNca { input: PathBuf, nca_id: String },
@@ -156,6 +164,93 @@ pub enum NxError {
         "NCA {nca} section {section} did not decrypt to a valid filesystem; the title key or key area key is wrong"
     )]
     WrongKey { nca: String, section: usize },
+
+    #[error(
+        "NCA {nca} section {section} has a compression layer, which extraction does not support"
+    )]
+    CompressedSectionUnsupported { nca: String, section: usize },
+
+    #[error("NCA {nca} section {section} declares its filesystem outside the section")]
+    InvalidDataLayer { nca: String, section: usize },
+
+    #[error("RomFS is malformed: {0}")]
+    InvalidRomfs(&'static str),
+
+    #[error("PFS0 is malformed: {0}")]
+    InvalidPfs0(&'static str),
+
+    #[error("filesystem entry name {0:?} is not a safe file name")]
+    UnsafeEntryName(String),
+
+    #[error(
+        "firmware NCA {0:?} is not named like a dump NCA: expected 32 hex digits followed by .nca or .cnmt.nca"
+    )]
+    InvalidFirmwareNcaName(String),
+
+    #[error(
+        "{} appears twice in the extracted filesystem (names may differ only in case)",
+        .0.display()
+    )]
+    DuplicateEntryName(PathBuf),
+
+    #[error("the inputs hold no RomFS or ExeFS to extract")]
+    NothingToExtract,
+
+    #[error(
+        "{} is not a Switch firmware dump: it lacks the SystemUpdate meta 0100000000000816 or the version title 0100000000000809",
+        .0.display()
+    )]
+    NotFirmware(PathBuf),
+
+    #[error(
+        "NCZ {nca} was read out of order so often that it would decode its payload over and over; decompress it first with `rom-converto nx decompress` to avoid that"
+    )]
+    NczReadOutOfOrder { nca: String },
+
+    #[error(
+        "could not restore {} after a failed extract ({source}); its previous contents are in {}",
+        .target.display(),
+        .backup.display()
+    )]
+    RestoreFailed {
+        target: PathBuf,
+        backup: PathBuf,
+        source: std::io::Error,
+    },
+
+    #[error(transparent)]
+    Nup(NupError),
+
+    #[error("main.npdm is invalid: {0}")]
+    InvalidNpdm(&'static str),
+
+    #[error("unsupported pack input: {0}")]
+    UnsupportedPackInput(String),
+
+    #[error("RAW dump is invalid: {0}")]
+    InvalidDump(String),
+
+    #[error("the input is {found} content; use the {} commands for it", .found.family())]
+    WrongPlatform { found: Platform },
+
+    #[error(
+        "a Switch 2 Edition holds more than one program, which a .nup cannot store; pack it to .nx"
+    )]
+    EditionNeedsNx,
+
+    #[error("the input already is a .{0}; choose the other format")]
+    SameFormat(&'static str),
+}
+
+/// Keeps the [`crate::util::Cancelled`] marker of a NUP error.
+impl From<NupError> for NxError {
+    fn from(err: NupError) -> Self {
+        match err {
+            NupError::Cancelled(c) => Self::Cancelled(c),
+            NupError::Io(err) => Self::IoError(err),
+            other => Self::Nup(other),
+        }
+    }
 }
 
 fn format_paths(paths: &[PathBuf]) -> String {

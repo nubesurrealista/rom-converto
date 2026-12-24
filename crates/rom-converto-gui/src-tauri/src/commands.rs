@@ -1,7 +1,8 @@
 use crate::info_cache::InfoCache;
 use crate::progress::TauriProgress;
-use rom_converto_lib::info::{DiscContent, InfoOptions, InfoResult, read_info};
-use rom_converto_lib::nintendo::nx::find_keys_file;
+use rom_converto_lib::info::{DiscContent, InfoOptions, InfoResult, read_input_info};
+use rom_converto_lib::keys::console::reroute_disc_key;
+use rom_converto_lib::nintendo::nx::{find_keys_file, keys_dirs};
 use rom_converto_lib::runner::models::{ComparisonData, RunData, RunRequest, RunStatus};
 use rom_converto_lib::runner::{is_cancelled_error, run_request};
 use rom_converto_lib::util::HashCache;
@@ -316,7 +317,8 @@ pub fn cmd_file_size(path: PathBuf) -> u64 {
 /// status row. Home-relative results are shortened to `~` for display.
 #[tauri::command]
 pub fn cmd_nx_keys_resolve(keys: Option<PathBuf>) -> Option<String> {
-    find_keys_file(keys.as_deref()).map(|p| rom_converto_lib::util::contract_tilde(&p))
+    find_keys_file(keys.as_deref(), &keys_dirs(None))
+        .map(|p| rom_converto_lib::util::contract_tilde(&p))
 }
 
 #[tauri::command]
@@ -324,26 +326,27 @@ pub async fn cmd_read_info(
     cache: State<'_, Arc<InfoCache>>,
     input: PathBuf,
     keys: Option<PathBuf>,
+    key: Option<PathBuf>,
 ) -> Result<String, String> {
     let cache_inner = cache.inner().clone();
     let result = tokio::task::spawn_blocking(move || -> Result<Arc<InfoResult>, anyhow::Error> {
-        if let Some(key) = InfoCache::key_for(&input, keys.as_deref())
-            && let Some(hit) = cache_inner.get(&key)
+        // Inspect has one picker and sends it as `keys`.
+        let (mut keys, mut key) = (keys, key);
+        reroute_disc_key(&mut keys, &mut key);
+        if let Some(cache_key) = InfoCache::key_for(&input, keys.as_deref(), key.as_deref())
+            && let Some(hit) = cache_inner.get(&cache_key)
         {
             return Ok(hit);
         }
-        let resolved = rom_converto_lib::util::resolve_input(
-            &input,
-            rom_converto_lib::info::SUPPORTED_INFO_EXTENSIONS,
-        )?;
         let opts = InfoOptions {
             keys_path: keys.clone(),
-            parent_path: None,
+            key: key.clone(),
+            ..Default::default()
         };
-        let info = read_info(resolved.path(), &opts)?;
+        let info = read_input_info(&input, &opts, &CancelToken::new())?;
         let arc = Arc::new(info);
-        if let Some(key) = InfoCache::key_for(&input, keys.as_deref()) {
-            cache_inner.insert(key, arc.clone());
+        if let Some(cache_key) = InfoCache::key_for(&input, keys.as_deref(), key.as_deref()) {
+            cache_inner.insert(cache_key, arc.clone());
         }
         Ok(arc)
     })
@@ -431,6 +434,9 @@ fn extract_icon_png(info: &InfoResult) -> Option<Vec<u8>> {
             .and_then(|f| f.control.as_ref())
             .and_then(|c| c.icon.as_ref())
             .map(|i| i.png_bytes.clone()),
+        InfoResult::NxFirmware(_) => None,
+        InfoResult::Nup(n) => n.icon.as_ref().map(|i| i.png_bytes.clone()),
+        InfoResult::Nxar(n) => n.icon.as_ref().map(|i| i.png_bytes.clone()),
         InfoResult::Chd(c) => c.content.as_ref().and_then(disc_content_icon_png),
         InfoResult::Cso(c) => c.content.as_ref().and_then(disc_content_icon_png),
         InfoResult::Xbox(x) => x
@@ -461,6 +467,7 @@ fn extract_icon_png(info: &InfoResult) -> Option<Vec<u8>> {
 fn disc_content_icon_png(content: &DiscContent) -> Option<Vec<u8>> {
     match content {
         DiscContent::Psp(p) => p.icon.as_ref().map(|i| i.png_bytes.clone()),
+        DiscContent::Ps3(p) => p.icon.as_ref().map(|i| i.png_bytes.clone()),
         DiscContent::Psx(_) => None,
     }
 }

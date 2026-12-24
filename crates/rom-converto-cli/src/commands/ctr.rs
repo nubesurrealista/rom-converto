@@ -1,15 +1,15 @@
 use crate::commands::info_command::InfoCommand;
-use crate::commands::{ConflictArgs, ConflictPolicyArg, OutputArgs};
+use crate::commands::{ConflictArgs, ConflictPolicyArg, KeysArgs, OutputArgs, SourceArgs};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
-use crate::commands::support::{
-    ALL_IMAGE_EXTS, DispatchCtx, require_info_input, require_input, save_ctr_icon,
-};
+use crate::commands::support::{ALL_IMAGE_EXTS, DispatchCtx, require_input, save_ctr_icon};
 use crate::util::{WriteDecision, ensure_input_exists, resolve_policy};
 use crate::{batch, dry_run, info_print};
 use anyhow::Result;
+use rom_converto_lib::keys::console::{Console, prepare};
 use rom_converto_lib::nintendo::ctr::generate_ticket_from_cdn;
+use rom_converto_lib::nintendo::ctr::seed::SeedSource;
 use rom_converto_lib::nintendo::ctr::verify::{
     CtrVerifyOptions, CtrVerifyResult, VERIFY_EXTS, verify_ctr, verify_ctr_batch,
 };
@@ -36,18 +36,18 @@ pub enum CtrCommands {
 #[derive(Parser, Debug, Clone, Eq, PartialEq)]
 #[command(
     long_about = "Convert CDN content to CIA format\n\nNote: By default the output CIA file is encrypted, if you want to decrypt it after conversion, use the --decrypt flag\nYou can also use the --compress flag to compress the CIA into Z3DS format (.zcia) after conversion, this requires the CIA to be decrypted first",
-    after_long_help = "EXAMPLES:\n  Single file:     rom-converto ctr cdn-to-cia ./cdn-content\n  Explicit output: rom-converto ctr cdn-to-cia ./cdn-content game.cia\n  Whole folder:    rom-converto ctr cdn-to-cia -R ./cdn-dumps --output-dir ./cia\n"
+    after_long_help = "EXAMPLES:\n  Single file:     rom-converto ctr cdn-to-cia ./cdn-content\n  Explicit output: rom-converto ctr cdn-to-cia ./cdn-content game.cia\n  Archive:         rom-converto ctr cdn-to-cia ./game.zip\n  Whole folder:    rom-converto ctr cdn-to-cia -R ./cdn-dumps --output-dir ./cia\n"
 )]
 pub struct CdnToCiaCommand {
-    /// Path to the CDN content directory
+    /// Path to the CDN content directory, or a zip, 7z, tar, or rar archive holding one CDN title
     #[arg(value_name = "CDN_DIR")]
     pub cdn_dir: PathBuf,
 
-    /// Output CIA file path, defaults to the folder name with .cia extension
+    /// Output CIA file path, defaults to the folder or archive name with .cia extension
     #[arg(value_name = "OUTPUT")]
     pub output: Option<PathBuf>,
 
-    /// Output CIA file path, defaults to the folder name with .cia extension
+    /// Output CIA file path, defaults to the folder or archive name with .cia extension
     #[arg(
         short = 'o',
         long = "output",
@@ -60,15 +60,15 @@ pub struct CdnToCiaCommand {
     #[arg(long = "output-dir", value_name = "DIR", conflicts_with_all = ["output", "output_flag"])]
     pub output_dir: Option<PathBuf>,
 
-    /// Clean up after conversion by removing the original CDN files
+    /// Clean up after conversion by removing the original CDN files. An archive is removed only when it holds nothing but the title; a multi-volume rar set is always kept
     #[arg(long, short = 'C', default_value = "false")]
     pub cleanup: bool,
 
-    /// Recursively iterate through all directories in the CDN_DIR directory and convert each to a CIA file
+    /// Convert each title folder and each CDN title archive (zip, 7z, tar, rar) directly inside CDN_DIR to its own CIA file
     #[arg(long, short = 'R', default_value = "false")]
     pub recursive: bool,
 
-    /// Ensure that a Ticket file exists in the CDN_DIR directory, generating one if it does not
+    /// Generate a ticket when the title has none. A folder gets the ticket file; an archive is left unchanged
     #[arg(long, short = 'T', default_value = "false")]
     pub ensure_ticket_exists: bool,
 
@@ -82,6 +82,13 @@ pub struct CdnToCiaCommand {
 
     #[command(flatten)]
     pub conflict: ConflictArgs,
+
+    /// 3DS seed database (seeddb.bin) to use with --decrypt instead of searching for one
+    #[arg(long, value_name = "FILE")]
+    pub seeddb: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
 }
 
 /// Generate a Ticket file from CDN content
@@ -98,6 +105,9 @@ pub struct GenerateCdnTicketCommand {
     /// Output Ticket file path
     #[arg(value_name = "OUTPUT", default_value = "ticket.tik")]
     pub output: PathBuf,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
 }
 
 /// Decrypt an encrypted 3DS ROM file
@@ -137,6 +147,13 @@ pub struct DecryptCommand {
 
     #[command(flatten)]
     pub conflict: ConflictArgs,
+
+    /// 3DS seed database (seeddb.bin) to use instead of searching for one
+    #[arg(long, value_name = "FILE")]
+    pub seeddb: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
 }
 
 /// Encrypt a decrypted 3DS ROM file
@@ -176,13 +193,20 @@ pub struct EncryptCommand {
 
     #[command(flatten)]
     pub conflict: ConflictArgs,
+
+    /// 3DS seed database (seeddb.bin) to use instead of searching for one
+    #[arg(long, value_name = "FILE")]
+    pub seeddb: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
 }
 
-/// Compress a decrypted 3DS ROM to the Z3DS format
+/// Compress a 3DS ROM to the Z3DS format
 #[derive(Parser, Debug, Clone, Eq, PartialEq)]
 #[command(
-    long_about = "Compress a decrypted 3DS ROM to the Z3DS format\n\nSupported input formats: .cia, .cci, .3ds, .cxi, .3dsx\nOutput extensions: .zcia, .zcci, .zcxi, .z3dsx\n\nNote: only decrypted ROMs can be compressed, since encrypted ROMs have near-zero compression ratios.\n\nUse --recursive/-R to point INPUT at a directory and compress every matching file in it and its subdirectories; pass --max-depth N to limit the descent depth (1 = top level only). In batch mode OUTPUT is ignored and each output is written next to its source.",
-    after_long_help = "EXAMPLES:\n  Single file:     rom-converto ctr compress game.cia\n  Explicit output: rom-converto ctr compress game.3ds game.z3ds\n  Whole folder:    rom-converto ctr compress -R ./roms --output-dir ./z3ds\n"
+    long_about = "Compress a 3DS ROM to the Z3DS format\n\nSupported input formats: .cia, .cci, .3ds, .cxi, .3dsx\nOutput extensions: .zcia, .zcci, .zcxi, .z3dsx\n\nNote: encrypted ROMs are refused since they barely compress. Pass --decrypt to decrypt them first through a temp file next to the output.\n\nUse --recursive/-R to point INPUT at a directory and compress every matching file in it and its subdirectories; pass --max-depth N to limit the descent depth (1 = top level only). In batch mode OUTPUT is ignored and each output is written next to its source.",
+    after_long_help = "EXAMPLES:\n  Single file:     rom-converto ctr compress game.cia\n  Explicit output: rom-converto ctr compress game.3ds game.z3ds\n  Encrypted ROM:   rom-converto ctr compress --decrypt game.cia\n  Whole folder:    rom-converto ctr compress -R ./roms --output-dir ./z3ds\n"
 )]
 pub struct CompressRomCommand {
     /// Input ROM file path, or a directory when --recursive is set (.cia, .cci, .3ds, .cxi, or .3dsx)
@@ -220,9 +244,23 @@ pub struct CompressRomCommand {
     #[command(flatten)]
     pub conflict: ConflictArgs,
 
-    /// Compress an encrypted ROM anyway, even though it barely compresses. Decrypt first with: rom-converto ctr decrypt <INPUT>
+    /// Compress an encrypted ROM anyway, even though it barely compresses. Use --decrypt to decrypt it first instead
     #[arg(long = "allow-encrypted", default_value_t = false)]
     pub allow_encrypted: bool,
+
+    /// Decrypt an encrypted ROM first (into a temp file next to the output, which needs free space for one more copy of the ROM), then compress it. An already decrypted ROM is compressed directly
+    #[arg(long, default_value_t = false)]
+    pub decrypt: bool,
+
+    /// 3DS seed database (seeddb.bin) to use instead of searching for one. Used with --decrypt
+    #[arg(long, value_name = "FILE", requires = "decrypt")]
+    pub seeddb: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
+
+    #[command(flatten)]
+    pub source: SourceArgs,
 }
 
 /// Decompress a Z3DS file back to the original ROM format
@@ -262,6 +300,9 @@ pub struct DecompressRomCommand {
 
     #[command(flatten)]
     pub conflict: ConflictArgs,
+
+    #[command(flatten)]
+    pub source: SourceArgs,
 }
 
 /// Convert between CIA and CCI/3DS formats
@@ -305,6 +346,9 @@ pub struct ConvertCommand {
 
     #[command(flatten)]
     pub conflict: ConflictArgs,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
 }
 
 /// Bundle 3DS ROM members into one Azahar bundle file
@@ -381,6 +425,9 @@ pub struct VerifyCommand {
     /// Maximum directory depth when --recursive is set. 1 = top level only. Omit for unlimited
     #[arg(long = "max-depth", value_name = "N", requires = "recursive")]
     pub max_depth: Option<usize>,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
 }
 
 /// Runs one `ctr` subcommand.
@@ -425,6 +472,8 @@ pub async fn run(command: CtrCommands, ctx: DispatchCtx<'_>) -> Result<()> {
             options.ensure_ticket_exists = Some(cmd.ensure_ticket_exists);
             options.decrypt = Some(cmd.decrypt);
             options.compress = Some(cmd.compress);
+            options.seeddb = cmd.seeddb;
+            options.keys = cmd.keys.keys;
             batch::run(
                 &run,
                 "ctr.cdn_to_cia",
@@ -436,6 +485,11 @@ pub async fn run(command: CtrCommands, ctx: DispatchCtx<'_>) -> Result<()> {
         }
         CtrCommands::GenerateCdnTicket(cmd) => {
             ensure_input_exists(&cmd.cdn_dir)?;
+            prepare(
+                cmd.keys.keys.as_deref(),
+                Some(&cmd.cdn_dir),
+                Some(Console::N3ds),
+            )?;
             if dry_run {
                 let decision = WriteDecision::Write(cmd.output.clone());
                 return dry_run::single(
@@ -452,7 +506,7 @@ pub async fn run(command: CtrCommands, ctx: DispatchCtx<'_>) -> Result<()> {
         }
         CtrCommands::Decrypt(cmd) => {
             require_input(&cmd.input, cmd.recursive)?;
-            let options = RunOptions::from(batch::Common {
+            let mut options = RunOptions::from(batch::Common {
                 recursive: cmd.recursive,
                 output_dir: cmd.out.output_dir,
                 output_template: cmd.out.output_template,
@@ -465,6 +519,8 @@ pub async fn run(command: CtrCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 ),
                 skip_space_check,
             });
+            options.seeddb = cmd.seeddb;
+            options.keys = cmd.keys.keys;
             batch::run(
                 &run,
                 "ctr.decrypt",
@@ -476,7 +532,7 @@ pub async fn run(command: CtrCommands, ctx: DispatchCtx<'_>) -> Result<()> {
         }
         CtrCommands::Encrypt(cmd) => {
             require_input(&cmd.input, cmd.recursive)?;
-            let options = RunOptions::from(batch::Common {
+            let mut options = RunOptions::from(batch::Common {
                 recursive: cmd.recursive,
                 output_dir: cmd.out.output_dir,
                 output_template: cmd.out.output_template,
@@ -489,6 +545,8 @@ pub async fn run(command: CtrCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 ),
                 skip_space_check,
             });
+            options.seeddb = cmd.seeddb;
+            options.keys = cmd.keys.keys;
             batch::run(
                 &run,
                 "ctr.encrypt",
@@ -515,6 +573,10 @@ pub async fn run(command: CtrCommands, ctx: DispatchCtx<'_>) -> Result<()> {
             });
             options.level = cmd.level;
             options.allow_encrypted = Some(cmd.allow_encrypted);
+            options.decrypt = Some(cmd.decrypt);
+            options.seeddb = cmd.seeddb;
+            options.keys = cmd.keys.keys;
+            cmd.source.apply(&mut options);
             batch::run(
                 &run,
                 "ctr.compress",
@@ -526,7 +588,7 @@ pub async fn run(command: CtrCommands, ctx: DispatchCtx<'_>) -> Result<()> {
         }
         CtrCommands::Decompress(cmd) => {
             require_input(&cmd.input, cmd.recursive)?;
-            let options = RunOptions::from(batch::Common {
+            let mut options = RunOptions::from(batch::Common {
                 recursive: cmd.recursive,
                 output_dir: cmd.out.output_dir,
                 output_template: cmd.out.output_template,
@@ -539,6 +601,7 @@ pub async fn run(command: CtrCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 ),
                 skip_space_check,
             });
+            cmd.source.apply(&mut options);
             batch::run(
                 &run,
                 "ctr.decompress",
@@ -564,6 +627,7 @@ pub async fn run(command: CtrCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 skip_space_check,
             });
             options.trim = Some(cmd.trim);
+            options.keys = cmd.keys.keys;
             batch::run(
                 &run,
                 "ctr.convert",
@@ -622,6 +686,12 @@ pub async fn run(command: CtrCommands, ctx: DispatchCtx<'_>) -> Result<()> {
             }
         }
         CtrCommands::Verify(cmd) => {
+            // A recursive run reads key files beside the folder, not beside each file.
+            prepare(
+                cmd.keys.keys.as_deref(),
+                Some(&cmd.input),
+                Some(Console::N3ds),
+            )?;
             let opts = CtrVerifyOptions {
                 verify_content_hashes: cmd.verify_content,
             };
@@ -652,7 +722,8 @@ pub async fn run(command: CtrCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 }
             } else {
                 ensure_input_exists(&cmd.input)?;
-                let resolved = rom_converto_lib::util::resolve_input(&cmd.input, VERIFY_EXTS)?;
+                let resolved =
+                    rom_converto_lib::util::resolve_input(&cmd.input, VERIFY_EXTS, &cancel)?;
                 let result =
                     verify_ctr(resolved.path(), &opts, &progress, &CancelToken::new()).await?;
                 match &result {
@@ -698,13 +769,10 @@ pub async fn run(command: CtrCommands, ctx: DispatchCtx<'_>) -> Result<()> {
             }
         }
         CtrCommands::Info(cmd) => {
-            if cmd.keys.is_some() {
-                anyhow::bail!("--keys is only supported by nx, wup, and ps3 info");
-            }
-            let input = require_info_input(&cmd.input)?;
-            ensure_input_exists(input)?;
-            let resolved = rom_converto_lib::util::resolve_input(input, ALL_IMAGE_EXTS)?;
-            let info = rom_converto_lib::nintendo::ctr::info::read_info(resolved.path())?;
+            let input = cmd.prepared_input(Some(Console::N3ds))?;
+            let resolved = rom_converto_lib::util::resolve_input(input, ALL_IMAGE_EXTS, &cancel)?;
+            let seeds = SeedSource::new(input, cmd.seeddb.clone())?;
+            let info = rom_converto_lib::nintendo::ctr::info::read_info(resolved.path(), &seeds)?;
             if let Some(dir) = &cmd.save_icon {
                 save_ctr_icon(&info, dir)?;
             }
@@ -832,6 +900,65 @@ mod tests {
             panic!("expected Compress");
         };
         assert!(!c.allow_encrypted);
+    }
+
+    #[test]
+    fn parses_compress_decrypt() {
+        let h = Harness::parse_from(["bin", "compress", "game.cia", "--decrypt"]);
+        let CtrCommands::Compress(c) = h.cmd else {
+            panic!("expected Compress");
+        };
+        assert!(c.decrypt);
+    }
+
+    #[test]
+    fn compress_decrypt_defaults_false() {
+        let h = Harness::parse_from(["bin", "compress", "game.cia"]);
+        let CtrCommands::Compress(c) = h.cmd else {
+            panic!("expected Compress");
+        };
+        assert!(!c.decrypt);
+    }
+
+    #[test]
+    fn compress_seeddb_requires_decrypt() {
+        // is_err() alone would also pass while --seeddb is unknown, so pin the kind.
+        let err =
+            Harness::try_parse_from(["bin", "compress", "game.cia", "--seeddb", "seeddb.bin"])
+                .expect_err("--seeddb must be refused without --decrypt");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn parses_compress_seeddb_with_decrypt() {
+        let h = Harness::parse_from([
+            "bin",
+            "compress",
+            "game.cia",
+            "--decrypt",
+            "--seeddb",
+            "seeddb.bin",
+        ]);
+        let CtrCommands::Compress(c) = h.cmd else {
+            panic!("expected Compress");
+        };
+        assert_eq!(c.seeddb, Some(PathBuf::from("seeddb.bin")));
+    }
+
+    #[test]
+    fn compress_decrypt_with_allow_encrypted() {
+        let h = Harness::parse_from([
+            "bin",
+            "compress",
+            "game.cia",
+            "--decrypt",
+            "--allow-encrypted",
+        ]);
+        let CtrCommands::Compress(c) = h.cmd else {
+            panic!("expected Compress");
+        };
+        assert!(c.decrypt);
+        assert!(c.allow_encrypted);
     }
 
     #[test]

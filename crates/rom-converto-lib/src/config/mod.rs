@@ -130,6 +130,11 @@ pub struct OrganizeDefaults {
     pub dat: Option<bool>,
     pub move_source: Option<bool>,
     pub playlists: Option<bool>,
+    pub bundle: Option<bool>,
+    pub no_trim: Option<bool>,
+    pub no_migrate: Option<bool>,
+    pub no_decrypt: Option<bool>,
+    pub no_compress: Option<bool>,
     pub filter_regex: Option<Vec<String>>,
     pub filter_regex_exclude: Option<Vec<String>>,
     pub filter_language: Option<Vec<String>>,
@@ -153,6 +158,7 @@ pub struct OrganizeDefaults {
     pub dir_letter_group: Option<bool>,
     pub multi_disc_dirs: Option<bool>,
     pub zip_format: Option<String>,
+    pub archive_format: Option<String>,
     pub zip_exclude: Option<String>,
     pub link_mode: Option<String>,
     pub symlink_relative: Option<bool>,
@@ -232,6 +238,11 @@ impl_merge_over!(OrganizeDefaults {
     dat,
     move_source,
     playlists,
+    bundle,
+    no_trim,
+    no_migrate,
+    no_decrypt,
+    no_compress,
     filter_regex,
     filter_regex_exclude,
     filter_language,
@@ -255,6 +266,7 @@ impl_merge_over!(OrganizeDefaults {
     dir_letter_group,
     multi_disc_dirs,
     zip_format,
+    archive_format,
     zip_exclude,
     link_mode,
     symlink_relative,
@@ -570,6 +582,40 @@ mod tests {
             cfg.organize.unwrap().clean_backup.unwrap(),
             Path::new(BASE).join("bak")
         );
+    }
+
+    #[test]
+    fn organize_bundle_key_reaches_run_options() {
+        let cfg = parse_str("[organize]\nbundle = true\n", base()).unwrap();
+        let mut options = crate::runner::models::RunOptions::default();
+        crate::runner::defaults::apply_organize_defaults(&mut options, None, cfg.organize.as_ref());
+        assert_eq!(serde_json::to_value(&options).unwrap()["bundle"], true);
+    }
+
+    #[test]
+    fn organize_no_trim_and_no_migrate_keys_reach_run_options() {
+        let cfg = parse_str("[organize]\nno_trim = true\nno_migrate = true\n", base()).unwrap();
+        let mut options = crate::runner::models::RunOptions::default();
+        crate::runner::defaults::apply_organize_defaults(&mut options, None, cfg.organize.as_ref());
+        let options = serde_json::to_value(&options).unwrap();
+        assert_eq!(options["no_trim"], true);
+        assert_eq!(options["no_migrate"], true);
+    }
+
+    #[test]
+    fn organize_no_decrypt_key_reaches_run_options() {
+        let cfg = parse_str("[organize]\nno_decrypt = true\n", base()).unwrap();
+        let mut options = crate::runner::models::RunOptions::default();
+        crate::runner::defaults::apply_organize_defaults(&mut options, None, cfg.organize.as_ref());
+        assert_eq!(serde_json::to_value(&options).unwrap()["no_decrypt"], true);
+    }
+
+    #[test]
+    fn organize_no_compress_key_reaches_run_options() {
+        let cfg = parse_str("[organize]\nno_compress = true\n", base()).unwrap();
+        let mut options = crate::runner::models::RunOptions::default();
+        crate::runner::defaults::apply_organize_defaults(&mut options, None, cfg.organize.as_ref());
+        assert_eq!(serde_json::to_value(&options).unwrap()["no_compress"], true);
     }
 
     #[test]

@@ -13,15 +13,16 @@ use tokio::fs::{self, File};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 
 use crate::nintendo::ctr::constants::{
-    CTR_KEYS_0, CTR_MEDIA_UNIT_SIZE, CTR_NCSD_PARTITIONS, EXEFS_ENTRY_SIZE, EXEFS_HEADER_SIZE,
+    CTR_MEDIA_UNIT_SIZE, CTR_NCSD_PARTITIONS, EXEFS_ENTRY_SIZE, EXEFS_HEADER_SIZE,
     EXEFS_MAX_FILE_ENTRIES, EXEFS_SECTION_BANNER, EXEFS_SECTION_ICON,
     NCCH_FLAGS_EXTRA_CRYPTO_INDEX, NCCH_FLAGS_OFFSET, NCCH_FLAGS7_FIXED_KEY, NCCH_FLAGS7_NOCRYPTO,
     NCCH_FLAGS7_SEED_CRYPTO, NCCH_MAGIC_OFFSET, NCSD_PARTITION_COUNT, NCSD_PARTITION_ENTRY_SIZE,
-    NCSD_PARTITION_TABLE_OFFSET, NCSD_TITLE_ID_OFFSET,
+    NCSD_PARTITION_TABLE_OFFSET, key_x,
 };
 use crate::nintendo::ctr::copy_to_private_scratch;
 use crate::nintendo::ctr::decrypt::cia::{
     Aes128Ctr, derive_ctr_key, extra_crypto_index, fixed_key, get_ncch_aes_counter, get_new_key,
+    read_ncsd_title_id,
 };
 use crate::nintendo::ctr::decrypt::model::NcchSection;
 use crate::nintendo::ctr::decrypt::util::{derive_title_key_from_ticket, gen_iv};
@@ -31,8 +32,10 @@ use crate::nintendo::ctr::models::cia::{
 use crate::nintendo::ctr::models::exe_fs_header::ExeFSHeader;
 use crate::nintendo::ctr::models::ncch_header::NcchHeader;
 use crate::nintendo::ctr::models::title_metadata::{ContentInfoRecord, TitleMetadata};
+use crate::nintendo::ctr::seed::SeedSource;
 use crate::nintendo::ctr::util::{align_64, is_twl_title_id, mirrored_output, run_batch};
 use crate::nintendo::ctr::z3ds::models::underlying_magic;
+use crate::util::embedded_keys::EmbeddedKey;
 use crate::util::{CancelToken, Cancelled, ProgressReporter, scratch_output_file};
 
 const ENCRYPT_EXTS: &[&str] = &["cia", "3ds", "cci", "cxi"];
@@ -49,6 +52,7 @@ pub fn derive_encrypted_path(input: &Path) -> PathBuf {
 pub async fn encrypt_rom(
     input: &Path,
     output: &Path,
+    seeds: &SeedSource,
     progress: &dyn ProgressReporter,
     cancel: CancelToken,
 ) -> Result<()> {
@@ -61,10 +65,10 @@ pub async fn encrypt_rom(
 
     if magic_buf == underlying_magic::NCSD {
         info!("Detected NCSD format (.3ds/.cci)");
-        encrypt_ncsd(input, output, progress, &cancel).await
+        encrypt_ncsd(input, output, seeds, progress, &cancel).await
     } else if magic_buf == underlying_magic::NCCH {
         info!("Detected standalone NCCH format (.cxi)");
-        encrypt_ncch(input, output, progress, &cancel).await
+        encrypt_ncch(input, output, seeds, progress, &cancel).await
     } else {
         let mut file = File::open(input).await?;
         let mut header_check = [0u8; 4];
@@ -73,7 +77,7 @@ pub async fn encrypt_rom(
 
         if u32::from_le_bytes(header_check) == CIA_HEADER_SIZE {
             info!("Detected CIA format");
-            encrypt_cia(input, output, progress, &cancel).await
+            encrypt_cia(input, output, seeds, progress, &cancel).await
         } else {
             Err(anyhow!(
                 "unrecognized format: no NCSD/NCCH magic at 0x100 and not a CIA file"
@@ -85,18 +89,21 @@ pub async fn encrypt_rom(
 async fn encrypt_ncsd(
     input: &Path,
     output: &Path,
+    seeds: &SeedSource,
     progress: &dyn ProgressReporter,
     cancel: &CancelToken,
 ) -> Result<()> {
     let input_size = fs::metadata(input).await?.len();
     progress.start(input_size, "Encrypting NCSD");
 
-    let (input_path, output_path) = (input.to_path_buf(), output.to_path_buf());
-    let (_staging, tmp, out) =
-        tokio::task::spawn_blocking(move || copy_to_private_scratch(&input_path, &output_path))
-            .await??;
+    let (input_path, output_path, token) =
+        (input.to_path_buf(), output.to_path_buf(), cancel.clone());
+    let (_staging, tmp, out) = tokio::task::spawn_blocking(move || {
+        copy_to_private_scratch(&input_path, &output_path, &token)
+    })
+    .await??;
     let mut out = File::from_std(out);
-    encrypt_ncsd_partitions(input, &mut out, progress, cancel).await?;
+    encrypt_ncsd_partitions(input, &mut out, seeds, progress, cancel).await?;
     drop(out);
     crate::util::publish_temp(tmp, output, true)?;
     progress.finish();
@@ -107,18 +114,21 @@ async fn encrypt_ncsd(
 async fn encrypt_ncch(
     input: &Path,
     output: &Path,
+    seeds: &SeedSource,
     progress: &dyn ProgressReporter,
     cancel: &CancelToken,
 ) -> Result<()> {
     let input_size = fs::metadata(input).await?.len();
     progress.start(input_size, "Encrypting NCCH");
 
-    let (input_path, output_path) = (input.to_path_buf(), output.to_path_buf());
-    let (_staging, tmp, out) =
-        tokio::task::spawn_blocking(move || copy_to_private_scratch(&input_path, &output_path))
-            .await??;
+    let (input_path, output_path, token) =
+        (input.to_path_buf(), output.to_path_buf(), cancel.clone());
+    let (_staging, tmp, out) = tokio::task::spawn_blocking(move || {
+        copy_to_private_scratch(&input_path, &output_path, &token)
+    })
+    .await??;
     let mut out = File::from_std(out);
-    encrypt_ncch_at(&mut out, 0, [0u8; 8], progress, cancel).await?;
+    encrypt_ncch_at(&mut out, 0, [0u8; 8], seeds, progress, cancel).await?;
     drop(out);
     crate::util::publish_temp(tmp, output, true)?;
     progress.finish();
@@ -131,6 +141,7 @@ async fn encrypt_ncch(
 pub async fn encrypt_rom_batch(
     input_dir: &Path,
     output_dir: Option<&Path>,
+    seeds: &SeedSource,
     progress: &dyn ProgressReporter,
     total_progress: &dyn ProgressReporter,
     max_depth: Option<usize>,
@@ -148,7 +159,7 @@ pub async fn encrypt_rom_batch(
             let output =
                 mirrored_output(&derive_encrypted_path(path), input_dir, output_dir).await?;
             debug!("Encrypting {} -> {}", path.display(), output.display());
-            encrypt_rom(path, &output, progress, cancel.clone()).await
+            encrypt_rom(path, &output, seeds, progress, cancel.clone()).await
         },
     )
     .await
@@ -157,6 +168,7 @@ pub async fn encrypt_rom_batch(
 async fn encrypt_ncsd_partitions(
     input: &Path,
     output: &mut File,
+    seeds: &SeedSource,
     progress: &dyn ProgressReporter,
     cancel: &CancelToken,
 ) -> Result<()> {
@@ -171,9 +183,7 @@ async fn encrypt_ncsd_partitions(
         anyhow::bail!("not a valid NCSD file: wrong magic");
     }
 
-    let mut title_id = [0u8; 8];
-    rom_file.seek(SeekFrom::Start(NCSD_TITLE_ID_OFFSET)).await?;
-    rom_file.read_exact(&mut title_id).await?;
+    let title_id = read_ncsd_title_id(&mut rom_file).await?;
 
     rom_file
         .seek(SeekFrom::Start(NCSD_PARTITION_TABLE_OFFSET as u64))
@@ -199,7 +209,7 @@ async fn encrypt_ncsd_partitions(
             "  Partition {i} ({partition_name}) at offset 0x{partition_offset:X}, size {size_mu} MU",
         );
 
-        encrypt_ncch_at(output, partition_offset, title_id, progress, cancel).await?;
+        encrypt_ncch_at(output, partition_offset, title_id, seeds, progress, cancel).await?;
     }
 
     Ok(())
@@ -208,6 +218,7 @@ async fn encrypt_ncsd_partitions(
 async fn encrypt_cia(
     input: &Path,
     output: &Path,
+    seeds: &SeedSource,
     progress: &dyn ProgressReporter,
     cancel: &CancelToken,
 ) -> Result<()> {
@@ -286,7 +297,15 @@ async fn encrypt_cia(
             .await?;
 
             if !is_twl {
-                encrypt_ncch_at(&mut content_file, 0, ticket_title_id, progress, cancel).await?;
+                encrypt_ncch_at(
+                    &mut content_file,
+                    0,
+                    ticket_title_id,
+                    seeds,
+                    progress,
+                    cancel,
+                )
+                .await?;
             }
 
             let hash = write_cbc_encrypted_content(
@@ -345,6 +364,7 @@ async fn encrypt_ncch_at(
     file: &mut File,
     ncch_offset: u64,
     mut title_id: [u8; 8],
+    seeds: &SeedSource,
     progress: &dyn ProgressReporter,
     cancel: &CancelToken,
 ) -> Result<()> {
@@ -365,7 +385,7 @@ async fn encrypt_ncch_at(
         title_id.reverse();
     }
 
-    let crypto = NcchCrypto::from_header(&header, title_id).await?;
+    let crypto = NcchCrypto::from_header(&header, title_id, seeds).await?;
 
     header_bytes[NCCH_FLAGS_OFFSET + 7] &= !NCCH_FLAGS7_NOCRYPTO;
     file.seek(SeekFrom::Start(ncch_offset)).await?;
@@ -373,7 +393,7 @@ async fn encrypt_ncch_at(
 
     if header.exhdrsize != 0 {
         let counter = get_ncch_aes_counter(&header, NcchSection::ExHeader);
-        let key = crypto.base_or_fixed_key();
+        let key = crypto.base_or_fixed_key()?;
         encrypt_stream_section(
             file,
             ncch_offset + EXEFS_HEADER_SIZE as u64,
@@ -400,7 +420,7 @@ async fn encrypt_ncch_at(
 
     if header.romfssize != 0 {
         let counter = get_ncch_aes_counter(&header, NcchSection::RomFS);
-        let key = crypto.romfs_key();
+        let key = crypto.romfs_key()?;
         encrypt_stream_section(
             file,
             ncch_offset + (header.romfsoffset as u64 * CTR_MEDIA_UNIT_SIZE as u64),
@@ -425,7 +445,11 @@ struct NcchCrypto {
 }
 
 impl NcchCrypto {
-    async fn from_header(header: &NcchHeader, title_id: [u8; 8]) -> Result<Self> {
+    async fn from_header(
+        header: &NcchHeader,
+        title_id: [u8; 8],
+        seeds: &SeedSource,
+    ) -> Result<Self> {
         let ncch_key_y = BigEndian::read_u128(header.signature[0..16].try_into()?);
         let uses_extra_crypto = header.flags[NCCH_FLAGS_EXTRA_CRYPTO_INDEX];
 
@@ -439,7 +463,7 @@ impl NcchCrypto {
         let use_seed_crypto = (header.flags[7] & NCCH_FLAGS7_SEED_CRYPTO) != 0;
         let mut key_y = ncch_key_y;
         if use_seed_crypto {
-            key_y = get_new_key(ncch_key_y, header, hex::encode(title_id)).await?;
+            key_y = get_new_key(ncch_key_y, header, title_id, seeds).await?;
         }
 
         Ok(Self {
@@ -451,20 +475,25 @@ impl NcchCrypto {
         })
     }
 
-    fn base_or_fixed_key(&self) -> [u8; 16] {
-        fixed_key(self.fixed_crypto)
-            .unwrap_or_else(|| derive_ctr_key(CTR_KEYS_0[0], self.ncch_key_y))
+    fn base_or_fixed_key(&self) -> EmbeddedKey<[u8; 16]> {
+        match fixed_key(self.fixed_crypto)? {
+            Some(key) => Ok(key),
+            None => derive_ctr_key(key_x(0)?, self.ncch_key_y),
+        }
     }
 
-    fn extra_key(&self) -> [u8; 16] {
+    fn extra_key(&self) -> EmbeddedKey<[u8; 16]> {
         derive_ctr_key(
-            CTR_KEYS_0[extra_crypto_index(self.uses_extra_crypto)],
+            key_x(extra_crypto_index(self.uses_extra_crypto))?,
             self.key_y,
         )
     }
 
-    fn romfs_key(&self) -> [u8; 16] {
-        fixed_key(self.fixed_crypto).unwrap_or_else(|| self.extra_key())
+    fn romfs_key(&self) -> EmbeddedKey<[u8; 16]> {
+        match fixed_key(self.fixed_crypto)? {
+            Some(key) => Ok(key),
+            None => self.extra_key(),
+        }
     }
 }
 
@@ -520,12 +549,12 @@ async fn encrypt_exefs_section(
     file.read_exact(&mut plain).await.context("reading ExeFS")?;
 
     let mut encrypted = plain.clone();
-    Aes128Ctr::new_from_slices(&crypto.base_or_fixed_key(), &counter)?
+    Aes128Ctr::new_from_slices(&crypto.base_or_fixed_key()?, &counter)?
         .apply_keystream(&mut encrypted);
 
     if crypto.uses_extra_crypto != 0 || crypto.use_seed_crypto {
         let mut extra_encrypted = plain.clone();
-        Aes128Ctr::new_from_slices(&crypto.extra_key(), &counter)?
+        Aes128Ctr::new_from_slices(&crypto.extra_key()?, &counter)?
             .apply_keystream(&mut extra_encrypted);
 
         for entry_idx in 0usize..EXEFS_MAX_FILE_ENTRIES {
@@ -752,11 +781,14 @@ impl CiaLayout {
 mod tests {
     use super::*;
     use crate::nintendo::ctr::constants::CIA_CONTENT_INDEX_SIZE;
+    #[cfg(feature = "embedded-keys")]
     use crate::nintendo::ctr::decrypt::cia::parse_and_decrypt_ncch;
-    use crate::nintendo::ctr::test_fixtures::{
-        SYNTH_CIA_TITLE_ID, make_cert, make_ncch_header_bytes, make_ticket, make_tmd,
-    };
+    use crate::nintendo::ctr::test_fixtures::{SYNTH_CIA_TITLE_ID, make_tmd};
+    #[cfg(feature = "embedded-keys")]
+    use crate::nintendo::ctr::test_fixtures::{make_cert, make_ncch_header_bytes, make_ticket};
+    #[cfg(feature = "embedded-keys")]
     use crate::util::NoProgress;
+    #[cfg(feature = "embedded-keys")]
     use binrw::{BinWrite, Endian};
 
     #[test]
@@ -784,6 +816,7 @@ mod tests {
         assert_eq!(error.to_string(), "TMD content info range out of bounds");
     }
 
+    #[cfg(feature = "embedded-keys")]
     fn make_plain_ncch_with_romfs() -> Vec<u8> {
         let romfs_offset_mu = 2u32;
         let romfs_size_mu = 1u32;
@@ -803,6 +836,7 @@ mod tests {
         data
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn ncch_encrypt_decrypt_round_trip() {
         let dir = tempfile::tempdir().unwrap();
@@ -815,23 +849,220 @@ mod tests {
         encrypt_rom(
             &plain_path,
             &encrypted_path,
+            &SeedSource::default(),
             &NoProgress,
             CancelToken::new(),
         )
         .await
         .unwrap();
         let mut out = File::create(&decrypted_path).await.unwrap();
-        parse_and_decrypt_ncch(&encrypted_path, &mut out, &NoProgress, &CancelToken::new())
-            .await
-            .unwrap();
+        parse_and_decrypt_ncch(
+            &encrypted_path,
+            &mut out,
+            &SeedSource::default(),
+            &NoProgress,
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap();
         out.flush().await.unwrap();
 
         assert_eq!(std::fs::read(&decrypted_path).unwrap(), plain);
     }
 
+    /// Decrypt must keep the flags7 bits it does not own, and flags[3] for 7.x
+    /// crypto, or re-encrypt cannot restore the original NCCH bytes.
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn ncch_round_trip_preserves_flags7_bits() {
+        const MANUAL_DISCLOSURE: u8 = 0x40;
+        const NO_MOUNT_ROMFS: u8 = 0x02;
+
+        for (flags3, bits) in [
+            (0, MANUAL_DISCLOSURE),
+            (0, MANUAL_DISCLOSURE | NO_MOUNT_ROMFS),
+            (1, MANUAL_DISCLOSURE),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut plain = make_plain_ncch_with_romfs();
+            plain[NCCH_FLAGS_OFFSET + 7] |= bits;
+            plain[NCCH_FLAGS_OFFSET + NCCH_FLAGS_EXTRA_CRYPTO_INDEX] = flags3;
+            let plain_path = dir.path().join("plain.cxi");
+            let encrypted_path = dir.path().join("encrypted.cxi");
+            let decrypted_path = dir.path().join("decrypted.cxi");
+            let reencrypted_path = dir.path().join("reencrypted.cxi");
+            std::fs::write(&plain_path, &plain).unwrap();
+
+            encrypt_rom(
+                &plain_path,
+                &encrypted_path,
+                &SeedSource::default(),
+                &NoProgress,
+                CancelToken::new(),
+            )
+            .await
+            .unwrap();
+            crate::nintendo::ctr::decrypt_rom(
+                &encrypted_path,
+                &decrypted_path,
+                &SeedSource::default(),
+                &NoProgress,
+                CancelToken::new(),
+            )
+            .await
+            .unwrap();
+            encrypt_rom(
+                &decrypted_path,
+                &reencrypted_path,
+                &SeedSource::default(),
+                &NoProgress,
+                CancelToken::new(),
+            )
+            .await
+            .unwrap();
+
+            let encrypted = std::fs::read(&encrypted_path).unwrap();
+            assert_eq!(
+                std::fs::read(&decrypted_path).unwrap(),
+                plain,
+                "decrypt must restore the plaintext, flags3 {flags3}, flags7 {bits:#04x}"
+            );
+            assert_eq!(
+                std::fs::read(&reencrypted_path).unwrap(),
+                encrypted,
+                "re-encrypt must restore the ciphertext, flags3 {flags3}, flags7 {bits:#04x}"
+            );
+            assert_eq!(
+                encrypted[NCCH_FLAGS_OFFSET + 7],
+                plain[NCCH_FLAGS_OFFSET + 7] & !NCCH_FLAGS7_NOCRYPTO,
+                "encrypt must only clear NoCrypto, flags3 {flags3}, flags7 {bits:#04x}"
+            );
+        }
+    }
+
+    /// Decrypt clears the fixed-key bit and keeps the other flags, so a decrypted
+    /// image never asks readers for a fixed key. The seed bit is covered by
+    /// `decrypted_flags7_clears_only_fixed_key_and_seed`.
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn decrypt_clears_fixed_key_keeps_other_flags() {
+        const MANUAL_DISCLOSURE: u8 = 0x40;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut plain = make_plain_ncch_with_romfs();
+        plain[NCCH_FLAGS_OFFSET + 7] =
+            NCCH_FLAGS7_NOCRYPTO | NCCH_FLAGS7_FIXED_KEY | MANUAL_DISCLOSURE;
+        let plain_path = dir.path().join("plain.cxi");
+        let encrypted_path = dir.path().join("encrypted.cxi");
+        let decrypted_path = dir.path().join("decrypted.cxi");
+        std::fs::write(&plain_path, &plain).unwrap();
+        let mut expected = plain.clone();
+        expected[NCCH_FLAGS_OFFSET + 7] = NCCH_FLAGS7_NOCRYPTO | MANUAL_DISCLOSURE;
+
+        encrypt_rom(
+            &plain_path,
+            &encrypted_path,
+            &SeedSource::default(),
+            &NoProgress,
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
+        crate::nintendo::ctr::decrypt_rom(
+            &encrypted_path,
+            &decrypted_path,
+            &SeedSource::default(),
+            &NoProgress,
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let decrypted = std::fs::read(&decrypted_path).unwrap();
+        assert_eq!(
+            decrypted[NCCH_FLAGS_OFFSET + 7],
+            NCCH_FLAGS7_NOCRYPTO | MANUAL_DISCLOSURE,
+            "decrypt must clear the fixed-key bit and keep ManualDisclosure"
+        );
+        assert_bytes_eq(&decrypted, &expected);
+    }
+
+    /// NCSD partitions go through the same NCCH header rewrite, so ManualDisclosure
+    /// and NoMountRomFS must survive a .3ds round trip with real RomFS sections.
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn ncsd_round_trip_preserves_manual_disclosure() {
+        use crate::nintendo::ctr::test_fixtures::make_fake_ncsd;
+
+        const MANUAL_DISCLOSURE: u8 = 0x40;
+        const NO_MOUNT_ROMFS: u8 = 0x02;
+
+        // Partition 0 sits at media unit 4 and its RomFS at media unit 2 of the NCCH.
+        let partition0 = 4 * CTR_MEDIA_UNIT_SIZE as usize;
+        let romfs = partition0 + 2 * CTR_MEDIA_UNIT_SIZE as usize
+            ..partition0 + 3 * CTR_MEDIA_UNIT_SIZE as usize;
+
+        for bits in [MANUAL_DISCLOSURE, MANUAL_DISCLOSURE | NO_MOUNT_ROMFS] {
+            let dir = tempfile::tempdir().unwrap();
+            let ncch = make_plain_ncch_with_romfs();
+            let mut plain = make_fake_ncsd(SYNTH_CIA_TITLE_ID)[..partition0].to_vec();
+            let image_mu = (partition0 + ncch.len()) as u32 / CTR_MEDIA_UNIT_SIZE;
+            let partition_mu = ncch.len() as u32 / CTR_MEDIA_UNIT_SIZE;
+            plain[0x104..0x108].copy_from_slice(&image_mu.to_le_bytes());
+            plain[0x108..0x110].copy_from_slice(&SYNTH_CIA_TITLE_ID.to_le_bytes());
+            plain[0x124..0x128].copy_from_slice(&partition_mu.to_le_bytes());
+            plain.extend_from_slice(&ncch);
+            plain[partition0 + NCCH_FLAGS_OFFSET + 7] |= bits;
+
+            let plain_path = dir.path().join("plain.3ds");
+            let encrypted_path = dir.path().join("encrypted.3ds");
+            let decrypted_path = dir.path().join("decrypted.3ds");
+            let reencrypted_path = dir.path().join("reencrypted.3ds");
+            std::fs::write(&plain_path, &plain).unwrap();
+
+            encrypt_rom(
+                &plain_path,
+                &encrypted_path,
+                &SeedSource::default(),
+                &NoProgress,
+                CancelToken::new(),
+            )
+            .await
+            .unwrap();
+            crate::nintendo::ctr::decrypt_rom(
+                &encrypted_path,
+                &decrypted_path,
+                &SeedSource::default(),
+                &NoProgress,
+                CancelToken::new(),
+            )
+            .await
+            .unwrap();
+            encrypt_rom(
+                &decrypted_path,
+                &reencrypted_path,
+                &SeedSource::default(),
+                &NoProgress,
+                CancelToken::new(),
+            )
+            .await
+            .unwrap();
+
+            let encrypted = std::fs::read(&encrypted_path).unwrap();
+            assert_bytes_eq(&std::fs::read(&decrypted_path).unwrap(), &plain);
+            assert_bytes_eq(&std::fs::read(&reencrypted_path).unwrap(), &encrypted);
+            assert_ne!(
+                &encrypted[romfs.clone()],
+                &plain[romfs.clone()],
+                "RomFS must be ciphertext after encrypt, bits {bits:#04x}"
+            );
+        }
+    }
+
     /// The staged copy is normalized, so a read-only input encrypts instead
     /// of failing its rewrite open, and an executable, world-writable input
     /// (common on FAT and SMB mounts) does not pass those bits on.
+    #[cfg(feature = "embedded-keys")]
     #[cfg(unix)]
     #[tokio::test]
     async fn encrypt_ncch_normalizes_the_input_mode() {
@@ -849,6 +1080,7 @@ mod tests {
             encrypt_rom(
                 &plain_path,
                 &encrypted_path,
+                &SeedSource::default(),
                 &NoProgress,
                 CancelToken::new(),
             )
@@ -865,6 +1097,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn cia_encrypt_decrypt_round_trip() {
         let dir = tempfile::tempdir().unwrap();
@@ -939,6 +1172,7 @@ mod tests {
         encrypt_rom(
             &plain_path,
             &encrypted_path,
+            &SeedSource::default(),
             &NoProgress,
             CancelToken::new(),
         )
@@ -947,6 +1181,7 @@ mod tests {
         crate::nintendo::ctr::decrypt_cia(
             &encrypted_path,
             &decrypted_path,
+            &SeedSource::default(),
             &NoProgress,
             CancelToken::new(),
         )
@@ -960,6 +1195,7 @@ mod tests {
         assert_bytes_eq(&decrypted_bytes, &buf);
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn cia_twl_encrypt_round_trip() {
         use crate::nintendo::ctr::constants::CTR_COMMON_KEYS_HEX;
@@ -986,7 +1222,7 @@ mod tests {
         let mut tid_iv = [0u8; 16];
         tid_iv[..8].copy_from_slice(&TWL_TITLE_ID.to_be_bytes());
         let mut title_key = [0xFFu8; 16]; // make_ticket's title_key field
-        cbc_decrypt(&CTR_COMMON_KEYS_HEX[1], &tid_iv, &mut title_key).unwrap();
+        cbc_decrypt(&CTR_COMMON_KEYS_HEX.unwrap()[1], &tid_iv, &mut title_key).unwrap();
 
         let mut enc_content = plain_content.clone();
         {
@@ -1058,6 +1294,7 @@ mod tests {
         crate::nintendo::ctr::decrypt_cia(
             &original_path,
             &decrypted_path,
+            &SeedSource::default(),
             &NoProgress,
             CancelToken::new(),
         )
@@ -1066,6 +1303,7 @@ mod tests {
         encrypt_rom(
             &decrypted_path,
             &reencrypted_path,
+            &SeedSource::default(),
             &NoProgress,
             CancelToken::new(),
         )
@@ -1086,6 +1324,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn cia_encrypt_decrypt_preserves_nonzero_index_romfs() {
         use crate::nintendo::ctr::decrypt::util::cbc_decrypt;
@@ -1120,6 +1359,7 @@ mod tests {
         encrypt_rom(
             &plain_path,
             &encrypted_path,
+            &SeedSource::default(),
             &NoProgress,
             CancelToken::new(),
         )
@@ -1128,6 +1368,7 @@ mod tests {
         crate::nintendo::ctr::decrypt_cia(
             &encrypted_path,
             &decrypted_path,
+            &SeedSource::default(),
             &NoProgress,
             CancelToken::new(),
         )
@@ -1164,13 +1405,17 @@ mod tests {
         .unwrap();
 
         let ncch_header = NcchHeader::read(&mut Cursor::new(&second_content[..0x200])).unwrap();
-        let crypto = NcchCrypto::from_header(&ncch_header, SYNTH_CIA_TITLE_ID.to_be_bytes())
-            .await
-            .unwrap();
+        let crypto = NcchCrypto::from_header(
+            &ncch_header,
+            SYNTH_CIA_TITLE_ID.to_be_bytes(),
+            &SeedSource::default(),
+        )
+        .await
+        .unwrap();
         let mut romfs =
             second_content[romfs_offset..romfs_offset + CTR_MEDIA_UNIT_SIZE as usize].to_vec();
         Aes128Ctr::new_from_slices(
-            &crypto.romfs_key(),
+            &crypto.romfs_key().unwrap(),
             &get_ncch_aes_counter(&ncch_header, NcchSection::RomFS),
         )
         .unwrap()
@@ -1178,6 +1423,7 @@ mod tests {
         assert_eq!(&romfs[..4], b"IVFC");
     }
 
+    #[cfg(feature = "embedded-keys")]
     fn assert_bytes_eq(left: &[u8], right: &[u8]) {
         if left == right {
             return;

@@ -1,8 +1,9 @@
+use crate::commands::SourceArgs;
 use crate::commands::info_command::InfoCommand;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
-use crate::commands::support::{ALL_IMAGE_EXTS, DispatchCtx, require_info_input, save_xbox_icon};
+use crate::commands::support::{ALL_IMAGE_EXTS, DispatchCtx, save_xbox_icon};
 use crate::util::{ensure_input_exists, resolve_policy};
 use crate::{batch, info_print};
 use anyhow::Result;
@@ -55,6 +56,9 @@ pub struct ConvertCommand {
     /// Overwrite the output file if it already exists
     #[arg(long, short = 'f', default_value_t = false)]
     pub force: bool,
+
+    #[command(flatten)]
+    pub source: SourceArgs,
 }
 
 /// Extract every file from an XISO
@@ -108,6 +112,7 @@ pub async fn run(command: XboxCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 skip_space_check,
             });
             options.media_patch = Some(!cmd.no_media_patch);
+            cmd.source.apply(&mut options);
             batch::run(
                 &run,
                 "xbox.convert",
@@ -138,12 +143,8 @@ pub async fn run(command: XboxCommands, ctx: DispatchCtx<'_>) -> Result<()> {
             .await?;
         }
         XboxCommands::Info(cmd) => {
-            if cmd.keys.is_some() {
-                anyhow::bail!("--keys is only supported by nx and wup info");
-            }
-            let input = require_info_input(&cmd.input)?;
-            ensure_input_exists(input)?;
-            let resolved = rom_converto_lib::util::resolve_input(input, ALL_IMAGE_EXTS)?;
+            let input = cmd.prepared_input(None)?;
+            let resolved = rom_converto_lib::util::resolve_input(input, ALL_IMAGE_EXTS, &cancel)?;
             let info = rom_converto_lib::microsoft::xbox::read_info(resolved.path())?;
             if let Some(dir) = &cmd.save_icon {
                 save_xbox_icon(&info, dir)?;

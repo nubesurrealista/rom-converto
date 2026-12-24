@@ -4,16 +4,16 @@ use aes::{
 };
 use byteorder::{BigEndian, ByteOrder, LittleEndian};
 
+use crate::keys::console::scramble;
 use crate::nintendo::ctr::constants::{
-    CTR_KEY_SCRAMBLE_C, CTR_KEYS_0, CTR_KEYS_1, CTR_MEDIA_UNIT_SIZE, CTR_NCSD_PARTITIONS,
-    CTR_SEED_COUNTRIES, EXEFS_ENTRY_SIZE, EXEFS_HEADER_SIZE, EXEFS_MAX_FILE_ENTRIES,
-    EXEFS_SECTION_BANNER, EXEFS_SECTION_ICON, NCCH_FLAGS_EXTRA_CRYPTO_INDEX, NCCH_FLAGS_OFFSET,
-    NCCH_FLAGS7_CRYPTO_METHOD, NCCH_FLAGS7_FIXED_KEY, NCCH_FLAGS7_NOCRYPTO,
+    CTR_MEDIA_UNIT_SIZE, CTR_NCSD_PARTITIONS, CTR_SEED_COUNTRIES, EXEFS_ENTRY_SIZE,
+    EXEFS_HEADER_SIZE, EXEFS_MAX_FILE_ENTRIES, EXEFS_SECTION_BANNER, EXEFS_SECTION_ICON,
+    NCCH_FLAGS_EXTRA_CRYPTO_INDEX, NCCH_FLAGS_OFFSET, NCCH_FLAGS7_FIXED_KEY, NCCH_FLAGS7_NOCRYPTO,
     NCCH_FLAGS7_SEED_CRYPTO, NCCH_MAGIC, NCCH_MAGIC_OFFSET, NCSD_PARTITION_COUNT,
     NCSD_PARTITION_ENTRY_SIZE, NCSD_PARTITION_TABLE_OFFSET, NCSD_TITLE_ID_OFFSET,
     TICKET_COMMON_KEY_IDX_OFFSET, TICKET_SIG_BODY_OFFSET, TICKET_TITLE_ID_OFFSET,
     TICKET_TITLE_KEY_OFFSET, TMD_CONTENT_COUNT_OFFSET, TMD_CONTENT_RECORD_SIZE,
-    TMD_CONTENT_RECORDS_OFFSET,
+    TMD_CONTENT_RECORDS_OFFSET, fixed_ncch_key, key_scramble_c, key_x,
 };
 use crate::nintendo::ctr::decrypt::model::{CiaContent, NcchSection};
 use crate::nintendo::ctr::decrypt::reader::{CiaReader, CiaReaderArgs};
@@ -25,10 +25,11 @@ use crate::nintendo::ctr::error::NintendoCTRError;
 use crate::nintendo::ctr::models::cia::{CIA_HEADER_SIZE, CiaHeader};
 use crate::nintendo::ctr::models::exe_fs_header::ExeFSHeader;
 use crate::nintendo::ctr::models::ncch_header::NcchHeader;
-use crate::nintendo::ctr::models::seeddb::SeedDatabase;
 use crate::nintendo::ctr::models::title_metadata::ContentChunkRecord;
+use crate::nintendo::ctr::seed::{SeedSource, derive_seed_key_y, seedcheck_value};
 use crate::nintendo::ctr::util::{align_64, is_twl_title_id};
 use crate::nintendo::ctr::z3ds::models::underlying_magic;
+use crate::util::embedded_keys::EmbeddedKey;
 use crate::util::worker_pool::{Pool, PoolChannelClosed, PoolOutcome, parallelism};
 use crate::util::{CancelToken, Cancelled, ProgressReporter, extent_end};
 use anyhow::{Context, anyhow};
@@ -60,12 +61,17 @@ pub(crate) fn extra_crypto_index(uses_extra_crypto: u8) -> usize {
     }
 }
 
-pub(crate) fn derive_ctr_key(key_x: u128, key_y: u128) -> [u8; 16] {
-    u128::to_be_bytes(scramblekey(key_x, key_y))
+pub(crate) fn derive_ctr_key(key_x: u128, key_y: u128) -> EmbeddedKey<[u8; 16]> {
+    Ok(u128::to_be_bytes(scramblekey(key_x, key_y)?))
 }
 
-pub(crate) fn fixed_key(fixed_crypto: u8) -> Option<[u8; 16]> {
-    (fixed_crypto != 0).then(|| u128::to_be_bytes(CTR_KEYS_1[(fixed_crypto as usize) - 1]))
+pub(crate) fn fixed_key(fixed_crypto: u8) -> EmbeddedKey<Option<[u8; 16]>> {
+    if fixed_crypto == 0 {
+        return Ok(None);
+    }
+    Ok(Some(u128::to_be_bytes(fixed_ncch_key(
+        (fixed_crypto as usize) - 1,
+    )?)))
 }
 
 type ContentHasher<'a> = Option<&'a mut Sha256>;
@@ -163,7 +169,7 @@ async fn write_exheader_section(
     progress: &dyn ProgressReporter,
 ) -> anyhow::Result<()> {
     let mut key = crypto.base_key;
-    if let Some(fixed) = fixed_key(crypto.fixed_crypto) {
+    if let Some(fixed) = fixed_key(crypto.fixed_crypto)? {
         key = fixed;
     }
 
@@ -204,7 +210,7 @@ async fn write_exefs_section(
     progress: &dyn ProgressReporter,
 ) -> anyhow::Result<()> {
     let mut working_key = opts.base_key;
-    if let Some(fixed) = fixed_key(opts.fixed_crypto) {
+    if let Some(fixed) = fixed_key(opts.fixed_crypto)? {
         working_key = fixed;
     }
 
@@ -212,12 +218,14 @@ async fn write_exefs_section(
     {
         anyhow::bail!("ExeFS section is shorter than its header");
     }
-    let extra_key = (opts.uses_extra_crypto != 0 || opts.use_seed_crypto).then(|| {
-        derive_ctr_key(
-            CTR_KEYS_0[extra_crypto_index(opts.uses_extra_crypto)],
-            opts.key_y,
-        )
-    });
+    let extra_key = (opts.uses_extra_crypto != 0 || opts.use_seed_crypto)
+        .then(|| {
+            derive_ctr_key(
+                key_x(extra_crypto_index(opts.uses_extra_crypto))?,
+                opts.key_y,
+            )
+        })
+        .transpose()?;
     let mut base_cipher = Aes128Ctr::new_from_slices(&working_key, &opts.ctr)?;
     let mut extra_cipher = extra_key
         .as_ref()
@@ -326,10 +334,10 @@ async fn write_romfs_section(
     cancel: &CancelToken,
 ) -> anyhow::Result<()> {
     let mut key = derive_ctr_key(
-        CTR_KEYS_0[extra_crypto_index(crypto.uses_extra_crypto)],
+        key_x(extra_crypto_index(crypto.uses_extra_crypto))?,
         crypto.key_y,
-    );
-    if let Some(fixed) = fixed_key(crypto.fixed_crypto) {
+    )?;
+    if let Some(fixed) = fixed_key(crypto.fixed_crypto)? {
         key = fixed;
     }
 
@@ -421,13 +429,8 @@ pub(crate) fn get_ncch_aes_counter(hdr: &NcchHeader, section: NcchSection) -> [u
     counter
 }
 
-fn scramblekey(key_x: u128, key_y: u128) -> u128 {
-    const MAX_BITS: u32 = 128;
-
-    let rol = |val: u128, r_bits: u32| (val << r_bits) | (val >> (MAX_BITS - r_bits));
-
-    let value = rol(key_x, 2) ^ key_y;
-    rol(value.wrapping_add(CTR_KEY_SCRAMBLE_C), 87)
+fn scramblekey(key_x: u128, key_y: u128) -> EmbeddedKey<u128> {
+    Ok(scramble(key_x, key_y, key_scramble_c()?))
 }
 
 async fn fetch_seed(title_id: &str) -> anyhow::Result<[u8; 16]> {
@@ -496,7 +499,7 @@ async fn write_to_file(
         return Ok(());
     }
 
-    let base_key = derive_ctr_key(CTR_KEYS_0[0], opts.keys[0]);
+    let base_key = derive_ctr_key(key_x(0)?, opts.keys[0])?;
 
     match opts.section {
         NcchSection::ExHeader => {
@@ -554,49 +557,35 @@ async fn write_to_file(
     Ok(())
 }
 
+/// The seed KeyY for an NCCH of the title `title_id` (big-endian): the
+/// first seed in the local databases of `seeds` that the header's seed
+/// check verifies, else the CDN's seed. A `--seeddb` file is the only
+/// source when given, so its missing seed is an error and no request goes
+/// out.
 pub(crate) async fn get_new_key(
     key_y: u128,
     header: &NcchHeader,
-    title_id: String,
+    title_id: [u8; 8],
+    seeds: &SeedSource,
 ) -> anyhow::Result<u128> {
-    static SEEDS: LazyLock<HashMap<String, [u8; 16]>> = LazyLock::new(|| {
-        let db_path = Path::new("seeddb.bin");
-        if let Ok(data) = std::fs::read(db_path)
-            && let Ok(seeddb) = SeedDatabase::read(&mut Cursor::new(data))
-        {
-            debug!("Loading {} seeds from seeddb.bin", seeddb.seed_count);
-            seeddb
-                .seeds
-                .into_iter()
-                .map(|seed| (seed.key, seed.value))
-                .collect()
-        } else {
-            debug!("No seeddb.bin found, starting with an empty seed map");
-            HashMap::new()
-        }
-    });
-
-    let mut seed = SEEDS.get(&title_id).copied();
-
-    if seed.is_none() {
-        let api_seed = fetch_seed(&title_id).await?;
-        seed = Some(api_seed)
+    let title = hex::encode(title_id);
+    if let Some(seed) = seeds.local_seed(title_id, &header.seedcheck)? {
+        return Ok(derive_seed_key_y(key_y, &seed));
     }
-
-    if let Some(seed) = seed {
-        let seed_check = BigEndian::read_u32(&header.seedcheck);
-        let mut revtid = hex::decode(&title_id)?;
-        revtid.reverse();
-        let sha_sum = sha256::digest([seed.to_vec(), revtid].concat());
-
-        if BigEndian::read_u32(&hex::decode(&sha_sum[..8])?) == seed_check {
-            let keystr = sha256::digest([u128::to_be_bytes(key_y), seed].concat());
-            return Ok(BigEndian::read_u128(&hex::decode(&keystr[..32])?));
-        }
+    if let Some(file) = &seeds.file {
+        return Err(anyhow!(
+            "{} holds no seed for title {title} that passes the seed check",
+            file.display()
+        ));
     }
-
+    let seed = fetch_seed(&title).await?;
+    let mut title_id_le = title_id;
+    title_id_le.reverse();
+    if seedcheck_value(&seed, &title_id_le) == BigEndian::read_u32(&header.seedcheck) {
+        return Ok(derive_seed_key_y(key_y, &seed));
+    }
     Err(anyhow!(
-        "Seed verification failed: SHA256 mismatch for title {title_id}"
+        "Seed verification failed: SHA256 mismatch for title {title}"
     ))
 }
 
@@ -617,6 +606,7 @@ pub async fn parse_ncch(
     out: &mut File,
     output: NcchOutput,
     mut hasher: ContentHasher<'_>,
+    seeds: &SeedSource,
     progress: &dyn ProgressReporter,
     cancel: &CancelToken,
 ) -> anyhow::Result<()> {
@@ -695,13 +685,17 @@ pub async fn parse_ncch(
     let mut key_y = ncch_key_y;
 
     if use_seed_crypto {
-        key_y = get_new_key(ncch_key_y, &header, hex::encode(title_id)).await?;
+        // The CDN seed fetch has no timeout, so a stalled request must still
+        // stop on cancel.
+        key_y = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Cancelled.into()),
+            key = get_new_key(ncch_key_y, &header, title_id, seeds) => key?,
+        };
         debug!("Uses 9.6 NCCH Seed crypto with KeyY: {key_y:032X}");
     }
 
-    // Preserve the crypto-method bit, set the NoCrypto flag (content is now decrypted)
-    tmp[NCCH_FLAGS_OFFSET + 7] =
-        tmp[NCCH_FLAGS_OFFSET + 7] & NCCH_FLAGS7_CRYPTO_METHOD | NCCH_FLAGS7_NOCRYPTO;
+    tmp[NCCH_FLAGS_OFFSET + 7] = decrypted_flags7(tmp[NCCH_FLAGS_OFFSET + 7]);
 
     out.seek(SeekFrom::Start(out_base)).await?;
     let mut writer = BufWriter::new(out);
@@ -786,10 +780,28 @@ pub async fn parse_ncch(
     Ok(())
 }
 
+/// Keep every flag except the crypto-only fixed-key and seed bits, so `ctr encrypt`
+/// restores ManualDisclosure and the rest; readers such as pyctr look up a seed
+/// whenever the seed bit is set, even on decrypted data.
+fn decrypted_flags7(flags7: u8) -> u8 {
+    flags7 & !(NCCH_FLAGS7_FIXED_KEY | NCCH_FLAGS7_SEED_CRYPTO) | NCCH_FLAGS7_NOCRYPTO
+}
+
+/// Read the NCSD media id as a big-endian title id, the order the seed lookup
+/// takes; the header stores it little-endian.
+pub(crate) async fn read_ncsd_title_id(file: &mut File) -> anyhow::Result<[u8; 8]> {
+    let mut title_id = [0u8; 8];
+    file.seek(SeekFrom::Start(NCSD_TITLE_ID_OFFSET)).await?;
+    file.read_exact(&mut title_id).await?;
+    title_id.reverse();
+    Ok(title_id)
+}
+
 pub async fn parse_and_decrypt_ncsd(
     input: &Path,
     out: &mut File,
     partition: Option<u8>,
+    seeds: &SeedSource,
     progress: &dyn ProgressReporter,
     cancel: &CancelToken,
 ) -> anyhow::Result<()> {
@@ -807,9 +819,7 @@ pub async fn parse_and_decrypt_ncsd(
         return Err(anyhow!("not a valid NCSD file: wrong magic"));
     }
 
-    let mut title_id = [0u8; 8];
-    rom_file.seek(SeekFrom::Start(NCSD_TITLE_ID_OFFSET)).await?;
-    rom_file.read_exact(&mut title_id).await?;
+    let title_id = read_ncsd_title_id(&mut rom_file).await?;
 
     // Partition table: 8 entries, each (offset_mu: u32, size_mu: u32) LE.
     rom_file
@@ -863,6 +873,7 @@ pub async fn parse_and_decrypt_ncsd(
                 content_size: u64::from(size_mu) * u64::from(CTR_MEDIA_UNIT_SIZE),
             },
             None,
+            seeds,
             progress,
             cancel,
         )
@@ -875,6 +886,7 @@ pub async fn parse_and_decrypt_ncsd(
 pub async fn parse_and_decrypt_ncch(
     input: &Path,
     out: &mut File,
+    seeds: &SeedSource,
     progress: &dyn ProgressReporter,
     cancel: &CancelToken,
 ) -> anyhow::Result<()> {
@@ -904,6 +916,7 @@ pub async fn parse_and_decrypt_ncch(
             content_size,
         },
         None,
+        seeds,
         progress,
         cancel,
     )
@@ -921,6 +934,7 @@ pub async fn parse_and_decrypt_ncch(
 pub async fn parse_and_decrypt_cia(
     input: &Path,
     out: &mut File,
+    seeds: &SeedSource,
     progress: &dyn ProgressReporter,
     cancel: &CancelToken,
 ) -> anyhow::Result<Vec<[u8; 32]>> {
@@ -1035,6 +1049,7 @@ pub async fn parse_and_decrypt_cia(
                     content_size: content.csize,
                 },
                 Some(&mut hasher),
+                seeds,
                 progress,
                 cancel,
             )
@@ -1140,8 +1155,39 @@ async fn copy_twl_content(
 mod tests {
     use super::*;
     use crate::util::NoProgress;
+
+    /// A `--seeddb` file is the only seed source: a seed it lacks or holds
+    /// wrong fails before the CDN fallback, which this test never reaches.
+    #[tokio::test]
+    async fn explicit_seeddb_without_the_seed_errors_before_the_cdn() {
+        use crate::nintendo::ctr::test_fixtures::{make_ncch_header_bytes, make_seeddb};
+        const TITLE_ID: u64 = 0x0004_0000_0012_3400;
+        let seed = [0x11; 16];
+        let mut header =
+            NcchHeader::read(&mut Cursor::new(make_ncch_header_bytes(TITLE_ID))).unwrap();
+        header.seedcheck = seedcheck_value(&seed, &TITLE_ID.to_le_bytes()).to_be_bytes();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("seeddb.bin");
+        let seeds = || SeedSource::new(dir.path(), Some(file.clone())).unwrap();
+        let id = TITLE_ID.to_be_bytes();
+
+        for entries in [vec![(TITLE_ID + 1, seed)], vec![(TITLE_ID, [0x22; 16])]] {
+            std::fs::write(&file, make_seeddb(&entries)).unwrap();
+            let err = get_new_key(7, &header, id, &seeds()).await.unwrap_err();
+            assert!(
+                err.to_string().contains(&file.display().to_string()),
+                "{err}"
+            );
+        }
+        std::fs::write(&file, make_seeddb(&[(TITLE_ID, seed)])).unwrap();
+        let key_y = get_new_key(7, &header, id, &seeds()).await.unwrap();
+        assert_eq!(key_y, derive_seed_key_y(7, &seed));
+    }
+    #[cfg(feature = "embedded-keys")]
     use binrw::BinWrite;
+    #[cfg(feature = "embedded-keys")]
     use tokio::io::AsyncReadExt;
+    #[cfg(feature = "embedded-keys")]
     fn make_sectioned_ncch(title_id: u64) -> (Vec<u8>, Vec<u8>) {
         use crate::nintendo::ctr::constants::{NCCH_FLAGS_OFFSET, NCCH_FLAGS7_NOCRYPTO};
         use crate::nintendo::ctr::test_fixtures::make_ncch_header_bytes;
@@ -1156,7 +1202,7 @@ mod tests {
         header[0x1B0..0x1B4].copy_from_slice(&3u32.to_le_bytes());
         header[0x1B4..0x1B8].copy_from_slice(&1u32.to_le_bytes());
         let parsed = NcchHeader::read(&mut Cursor::new(&header)).unwrap();
-        let key = derive_ctr_key(CTR_KEYS_0[0], key_y);
+        let key = derive_ctr_key(key_x(0).unwrap(), key_y).unwrap();
 
         let mut ncch = vec![0xA5; 0x800];
         ncch[..0x200].copy_from_slice(&header);
@@ -1203,13 +1249,14 @@ mod tests {
             .to_vec()
     }
 
+    #[cfg(feature = "embedded-keys")]
     fn synthetic_title_key(title_id: u64) -> [u8; 16] {
         use crate::nintendo::ctr::constants::CTR_COMMON_KEYS_HEX;
 
         let mut iv = [0u8; 16];
         iv[..8].copy_from_slice(&title_id.to_be_bytes());
         let mut title_key = [0xFFu8; 16];
-        cbc_decrypt(&CTR_COMMON_KEYS_HEX[1], &iv, &mut title_key).unwrap();
+        cbc_decrypt(&CTR_COMMON_KEYS_HEX.unwrap()[1], &iv, &mut title_key).unwrap();
         title_key
     }
     #[tokio::test]
@@ -1266,6 +1313,7 @@ mod tests {
         assert_eq!(tokio::fs::read(out_path).await.unwrap(), plaintext);
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn write_exefs_section_streams_multiple_chunks() {
         let key = [0x24; 16];
@@ -1288,7 +1336,7 @@ mod tests {
         Aes128Ctr::new_from_slices(&key, &counter)
             .unwrap()
             .apply_keystream(&mut encrypted);
-        let extra_key = derive_ctr_key(CTR_KEYS_0[1], key_y);
+        let extra_key = derive_ctr_key(key_x(1).unwrap(), key_y).unwrap();
         let mut extra_encrypted = plaintext.clone();
         Aes128Ctr::new_from_slices(&extra_key, &counter)
             .unwrap()
@@ -1430,8 +1478,14 @@ mod tests {
         let out_path = tmp.path().join("out.bin");
         let mut out = File::create(&out_path).await.unwrap();
 
-        let result =
-            parse_and_decrypt_ncch(&in_path, &mut out, &NoProgress, &CancelToken::new()).await;
+        let result = parse_and_decrypt_ncch(
+            &in_path,
+            &mut out,
+            &SeedSource::default(),
+            &NoProgress,
+            &CancelToken::new(),
+        )
+        .await;
         assert!(
             result.is_err(),
             "section offset past the declared content size must be rejected"
@@ -1475,6 +1529,7 @@ mod tests {
                 content_size: 0x200,
             },
             None,
+            &SeedSource::default(),
             &NoProgress,
             &CancelToken::new(),
         )
@@ -1518,6 +1573,7 @@ mod tests {
                 content_size: 0x300,
             },
             None,
+            &SeedSource::default(),
             &NoProgress,
             &CancelToken::new(),
         )
@@ -1528,6 +1584,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn decrypt_ncch_romfs_without_titlekey_cbc_preserves_ivfc_magic() {
         use crate::nintendo::ctr::test_fixtures::synth_cia_with_content;
@@ -1543,15 +1600,22 @@ mod tests {
         let out_path = in_path.with_extension("out.ncch");
         let mut out = File::create(&out_path).await.unwrap();
 
-        parse_and_decrypt_cia(&in_path, &mut out, &NoProgress, &CancelToken::new())
-            .await
-            .unwrap();
+        parse_and_decrypt_cia(
+            &in_path,
+            &mut out,
+            &SeedSource::default(),
+            &NoProgress,
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap();
         out.flush().await.unwrap();
         let decrypted = tokio::fs::read(out_path).await.unwrap();
         assert_eq!(&decrypted[0x600..0x604], b"IVFC");
         assert_eq!(decrypted, expected);
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn decrypt_titlekey_encrypted_multi_content_sections_round_trip() {
         use crate::nintendo::ctr::test_fixtures::synth_cia_with_content;
@@ -1573,9 +1637,15 @@ mod tests {
         let out_path = in_path.with_extension("out.ncch");
         let mut out = File::create(&out_path).await.unwrap();
 
-        parse_and_decrypt_cia(&in_path, &mut out, &NoProgress, &CancelToken::new())
-            .await
-            .unwrap();
+        parse_and_decrypt_cia(
+            &in_path,
+            &mut out,
+            &SeedSource::default(),
+            &NoProgress,
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap();
         out.flush().await.unwrap();
         let decrypted = tokio::fs::read(out_path).await.unwrap();
         let mut expected = expected0;
@@ -1622,6 +1692,7 @@ mod tests {
                 content_size: 0xFFFF_FFFF,
             },
             None,
+            &SeedSource::default(),
             &NoProgress,
             &CancelToken::new(),
         )
@@ -1631,6 +1702,7 @@ mod tests {
 
     /// The pooled RomFS path must invert one continuous AES-CTR stream,
     /// regardless of how the section is split across worker chunks.
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn write_romfs_section_matches_continuous_stream() {
         let key_y: u128 = 0x0123_4567_89AB_CDEF_0011_2233_4455_6677;
@@ -1643,7 +1715,7 @@ mod tests {
         let plaintext: Vec<u8> = (0..size)
             .map(|i| (i.wrapping_mul(31) % 251) as u8)
             .collect();
-        let key = derive_ctr_key(CTR_KEYS_0[0], key_y);
+        let key = derive_ctr_key(key_x(0).unwrap(), key_y).unwrap();
 
         // Reference: encrypt the plaintext with one continuous keystream; the
         // decrypt must invert it back to the plaintext.
@@ -1708,6 +1780,7 @@ mod tests {
     }
 
     /// The outer CBC layer must decrypt continuously across RomFS read chunks.
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn write_romfs_section_streams_titlekey_cbc_across_chunks() {
         let key_y: u128 = 0x0123_4567_89AB_CDEF_0011_2233_4455_6677;
@@ -1721,7 +1794,7 @@ mod tests {
         let plaintext: Vec<u8> = (0..size)
             .map(|i| (i.wrapping_mul(31) % 251) as u8)
             .collect();
-        let key = derive_ctr_key(CTR_KEYS_0[0], key_y);
+        let key = derive_ctr_key(key_x(0).unwrap(), key_y).unwrap();
         let mut inner_encrypted = plaintext.clone();
         Aes128Ctr::new_from_slices(&key, &counter)
             .unwrap()
@@ -1785,6 +1858,7 @@ mod tests {
     /// the outer titlekey CBC layer: the content is a modcrypt SRL, not an NCCH,
     /// so the NCCH probe/gate and parse must be skipped. Drives the full assembly
     /// so the output is a real CIA with the TMD encrypted bit cleared.
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn decrypt_twl_dsiware_cia_strips_titlekey_layer() {
         use crate::nintendo::ctr::cia::decrypt_from_encrypted_cia;
@@ -1814,7 +1888,7 @@ mod tests {
         let mut tid = [0u8; 16];
         tid[..8].copy_from_slice(&title_id.to_be_bytes());
         let mut title_key = [0xFFu8; 16];
-        cbc_decrypt(&CTR_COMMON_KEYS_HEX[1], &tid, &mut title_key).unwrap();
+        cbc_decrypt(&CTR_COMMON_KEYS_HEX.unwrap()[1], &tid, &mut title_key).unwrap();
 
         let plaintexts: Vec<Vec<u8>> = (0..2u32)
             .map(|c| {
@@ -1837,9 +1911,15 @@ mod tests {
 
         let out = File::create(&out_path).await.unwrap();
         let mut writer = BufWriter::new(out);
-        decrypt_from_encrypted_cia(&in_path, &mut writer, &NoProgress, &CancelToken::new())
-            .await
-            .unwrap();
+        decrypt_from_encrypted_cia(
+            &in_path,
+            &mut writer,
+            &SeedSource::default(),
+            &NoProgress,
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap();
         writer.flush().await.unwrap();
         drop(writer);
 
@@ -1868,28 +1948,55 @@ mod tests {
         assert_eq!(extra_crypto_index(255), 0);
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[test]
     fn scramblekey_deterministic() {
         let key_x: u128 = 0x1234_5678_9ABC_DEF0_1234_5678_9ABC_DEF0;
         let key_y: u128 = 0xFEDC_BA98_7654_3210_FEDC_BA98_7654_3210;
-        let result1 = scramblekey(key_x, key_y);
-        let result2 = scramblekey(key_x, key_y);
+        let result1 = scramblekey(key_x, key_y).unwrap();
+        let result2 = scramblekey(key_x, key_y).unwrap();
         assert_eq!(result1, result2);
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[test]
     fn scramblekey_zero_inputs() {
         // ROL(ROL(0, 2) ^ 0 + C, 87) = ROL(C, 87)
-        let result = scramblekey(0, 0);
-        let expected = CTR_KEY_SCRAMBLE_C.rotate_left(87);
+        let result = scramblekey(0, 0).unwrap();
+        let expected = key_scramble_c().unwrap().rotate_left(87);
         assert_eq!(result, expected);
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[test]
     fn scramblekey_different_inputs_different_outputs() {
-        let r1 = scramblekey(1, 0);
-        let r2 = scramblekey(0, 1);
+        let r1 = scramblekey(1, 0).unwrap();
+        let r2 = scramblekey(0, 1).unwrap();
         assert_ne!(r1, r2);
+    }
+
+    /// The NCSD media id is stored little-endian, while the seed lookup keys
+    /// titles by the big-endian id.
+    #[tokio::test]
+    async fn read_ncsd_title_id_returns_big_endian() {
+        let tmp = tempfile::tempdir().unwrap();
+        let in_path = tmp.path().join("media-id.3ds");
+        let mut image = vec![0u8; 0x200];
+        image[0x108..0x110].copy_from_slice(&0x000400000C123456u64.to_le_bytes());
+        std::fs::write(&in_path, &image).unwrap();
+        let mut file = File::open(&in_path).await.unwrap();
+
+        let title_id = read_ncsd_title_id(&mut file).await.unwrap();
+        assert_eq!(title_id, 0x000400000C123456u64.to_be_bytes());
+    }
+
+    /// An encrypted seed fixture needs a seed, so the rewrite is checked on its
+    /// own: fixed-key (0x01) and seed (0x20) go, NoCrypto is set, the rest stays.
+    #[test]
+    fn decrypted_flags7_clears_only_fixed_key_and_seed() {
+        assert_eq!(decrypted_flags7(0x01 | 0x02 | 0x20 | 0x40), 0x46);
+        assert_eq!(decrypted_flags7(0xFF), 0xDE);
+        assert_eq!(decrypted_flags7(0x00), NCCH_FLAGS7_NOCRYPTO);
     }
 
     #[tokio::test]
@@ -1929,9 +2036,36 @@ mod tests {
         assert_eq!(out.metadata().await.unwrap().len(), 0);
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[test]
     fn derive_ctr_key_returns_16_bytes() {
-        let key = derive_ctr_key(12345, 67890);
+        let key = derive_ctr_key(12345, 67890).unwrap();
         assert_eq!(key.len(), 16);
+    }
+
+    #[tokio::test]
+    async fn seed_ncch_with_cancelled_token_stops_before_cdn_fetch() {
+        use crate::nintendo::ctr::test_fixtures::{SYNTH_CIA_TITLE_ID, make_ncch_header_bytes};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ncch = make_ncch_header_bytes(SYNTH_CIA_TITLE_ID);
+        ncch[NCCH_FLAGS_OFFSET + 7] = NCCH_FLAGS7_SEED_CRYPTO;
+        let input = tmp.path().join("game.cxi");
+        std::fs::write(&input, &ncch).unwrap();
+        let empty_dir = tmp.path().join("empty");
+        std::fs::create_dir(&empty_dir).unwrap();
+        let seeds = SeedSource::new(&empty_dir, None).unwrap();
+        let mut out = File::create(tmp.path().join("out.cxi")).await.unwrap();
+        let cancel = CancelToken::new();
+        cancel.cancel();
+
+        let err = parse_and_decrypt_ncch(&input, &mut out, &seeds, &NoProgress, &cancel)
+            .await
+            .expect_err("a pre-cancelled token must stop the seed path");
+
+        assert!(
+            Cancelled::in_chain(&err),
+            "error chain must carry the cancelled variant"
+        );
     }
 }

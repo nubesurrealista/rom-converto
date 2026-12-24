@@ -18,8 +18,10 @@ pub mod defaults;
 pub(crate) mod ops;
 mod ops_misc;
 mod ops_ms;
+mod ops_nx_pack;
 mod ops_sony;
 mod organize;
+mod release;
 
 /// Request, response, and progress-event types for [`run_json`] and friends.
 pub mod models;
@@ -196,6 +198,27 @@ pub async fn run_request(
     }
 
     let req = apply_config_defaults(req)?;
+    if req.options.delete_source == Some(true)
+        && ops::find_op(&req.operation)
+            .is_some_and(|op| !release::DELETE_SOURCE_OPS.contains(&op.name))
+    {
+        return Err(invalid_arg(format!(
+            "delete_source is not supported for {}",
+            req.operation
+        )));
+    }
+    if req.operation == "ps3.decrypt" && req.options.skip_probe == Some(true) {
+        if req.options.delete_source == Some(true) {
+            return Err(invalid_arg(
+                "--skip-probe cannot be combined with --delete-source: without the probe a wrong key or an already decrypted ISO yields an unusable output, so the source must stay",
+            ));
+        }
+        if req.options.recursive == Some(true) && req.options.key.is_some() {
+            return Err(invalid_arg(
+                "--skip-probe cannot be combined with --recursive and --key: without the probe every disc needs its own key, so put a <disc>.dkey beside each ISO or label its entry in ps3_disc.keys",
+            ));
+        }
+    }
     let report = req.options.report.clone();
     let response = if req.options.recursive.unwrap_or(false) {
         run_batch_request(req.clone(), progress, cancel.clone()).await?
@@ -263,6 +286,9 @@ mod tests {
     use crate::disc::chd::DiscMode;
     use crate::util::{ChecksumBounds, FileStatus, HashAlgo};
     use serde_json::{Value, json};
+
+    #[cfg(feature = "embedded-keys")]
+    mod rvl_cdn_to_wad;
 
     #[test]
     fn status_codes_are_stable() {
@@ -463,6 +489,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disc_convert_plans_target_and_rejects_extension_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("game.iso");
+        std::fs::write(&input, vec![0u8; 4096]).unwrap();
+        let mut req = json!({
+            "operation": "rvl.convert",
+            "input": input,
+            "dry_run": true,
+            "options": { "format": "wbfs" }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        let Some(models::RunData::Plan(line)) = res.data else {
+            panic!("expected plan");
+        };
+        assert_eq!(line.output, input.with_extension("wbfs"));
+        req["output"] = json!(dir.path().join("output.iso"));
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(!res.ok, "{res:?}");
+        assert_eq!(res.status, RunStatus::InvalidArgument.as_i32());
+    }
+
+    #[tokio::test]
+    async fn disc_convert_skips_already_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("game.iso");
+        let bytes = crate::nintendo::dol::test_fixtures::make_fake_gamecube_iso(0x20000);
+        std::fs::write(&input, &bytes).unwrap();
+        let req = json!({
+            "operation": "dol.convert", "input": input,
+            "options": { "format": "iso", "on_conflict": "overwrite" }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        assert_eq!(res.records[0].status, FileStatus::Skipped);
+        assert!(res.records[0].output_path.is_empty());
+        assert_eq!(std::fs::read(&input).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn disc_convert_explicit_same_format_output_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("game.iso");
+        let output = dir.path().join("copy.iso");
+        let bytes = crate::nintendo::dol::test_fixtures::make_fake_gamecube_iso(0x20000);
+        std::fs::write(&input, &bytes).unwrap();
+        let req = json!({
+            "operation": "dol.convert", "input": input, "output": output,
+            "options": { "skip_space_check": true }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        assert_eq!(res.records[0].status, FileStatus::Ok);
+        assert_eq!(std::fs::read(output).unwrap(), bytes);
+        assert_eq!(std::fs::read(input).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn disc_convert_self_output_respects_non_overwriting_policies() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("game.iso");
+        let bytes = crate::nintendo::dol::test_fixtures::make_fake_gamecube_iso(0x20000);
+        std::fs::write(&input, &bytes).unwrap();
+        for policy in ["overwrite", "overwrite-invalid", "skip", "rename"] {
+            let req = json!({
+                "operation": "dol.convert", "input": input, "output": input, "dry_run": true,
+                "options": { "on_conflict": policy }
+            });
+            let res = run_json(&req.to_string(), CancelToken::new()).await;
+            if policy.starts_with("overwrite") {
+                assert!(!res.ok, "{res:?}");
+                assert_eq!(res.status, RunStatus::InvalidArgument.as_i32());
+            } else {
+                assert!(res.ok, "{res:?}");
+                assert_eq!(
+                    res.records[0].status,
+                    if policy == "skip" {
+                        FileStatus::Skipped
+                    } else {
+                        FileStatus::Ok
+                    }
+                );
+            }
+            assert_eq!(std::fs::read(&input).unwrap(), bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn disc_convert_validates_block_size_before_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("game.iso");
+        std::fs::write(&input, b"dry run input").unwrap();
+        let req = json!({
+            "operation": "dol.convert", "input": input, "dry_run": true,
+            "options": { "format": "gcz", "block_size": 12345 }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(!res.ok, "{res:?}");
+        assert_eq!(res.status, RunStatus::InvalidArgument.as_i32());
+        assert!(!input.with_extension("gcz").exists());
+    }
+
+    #[tokio::test]
+    async fn dol_decompress_respects_wbfs_output_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("game.iso");
+        let input = dir.path().join("game.rvz");
+        let output = dir.path().join("game.wbfs");
+        let bytes = crate::nintendo::rvl::test_fixtures::make_fake_wii_iso(0x40_0000);
+        std::fs::write(&iso, &bytes).unwrap();
+        crate::nintendo::disc::rvz::compress_disc(
+            &iso,
+            &input,
+            crate::nintendo::disc::rvz::RvzCompressOptions::default(),
+            &crate::util::NoProgress,
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
+        let req = json!({
+            "operation": "dol.decompress", "input": input, "output": output,
+            "options": { "skip_space_check": true }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        assert_eq!(res.records[0].status, FileStatus::Ok);
+        let mut reader = crate::nintendo::disc::wbfs::reader::WbfsReader::open(&output).unwrap();
+        let mut header = vec![0; 0x80];
+        std::io::Read::read_exact(&mut reader, &mut header).unwrap();
+        assert_eq!(header, bytes[..0x80]);
+    }
+
+    #[tokio::test]
     async fn cdn_output_dir_alias_falls_back_and_canonical_wins() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("cdn");
@@ -497,6 +656,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "embedded-keys")]
     #[tokio::test]
     async fn ctr_cdn_to_cia_dsiware_with_ticket_flag() {
         use crate::nintendo::ctr::models::cia::CiaFile;
@@ -633,6 +793,33 @@ mod tests {
     }
 
     #[test]
+    fn disc_convert_config_level_only_fills_rvz_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("rom-converto.toml");
+        std::fs::write(&config, "[dol]\nlevel = 22\n[rvl]\nlevel = 22\n").unwrap();
+        for operation in ["dol.convert", "rvl.convert"] {
+            for (options, output, expected) in [
+                (json!({}), None, None),
+                (json!({ "format": "gcz" }), None, None),
+                (json!({ "format": "rvz" }), None, Some(22)),
+                (json!({}), Some("game.rvz"), Some(22)),
+                (json!({ "format": "gcz", "level": 4 }), None, Some(4)),
+            ] {
+                let req: RunRequest = serde_json::from_value(json!({
+                    "operation": operation, "config": config, "options": options, "output": output
+                }))
+                .unwrap();
+                assert_eq!(apply_config_defaults(req).unwrap().options.level, expected);
+            }
+        }
+        let req: RunRequest = serde_json::from_value(json!({
+            "operation": "rvl.convert", "config": config, "options": { "format": "wia" }
+        }))
+        .unwrap();
+        assert_eq!(apply_config_defaults(req).unwrap().options.level, None);
+    }
+
+    #[test]
     fn config_defaults_fill_missing_options() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("rom-converto.toml");
@@ -678,5 +865,51 @@ mod tests {
         req.options.input_checksum_min = Some("sha256".to_string());
         req.options.input_checksum_max = Some("crc32".to_string());
         assert!(dat_checksum_bounds(&req, &algos).is_err());
+    }
+
+    #[tokio::test]
+    async fn ps3_decrypt_refuses_skip_probe_with_delete_source_or_a_batch_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("game.iso");
+        std::fs::write(&iso, b"not a ps3 disc").unwrap();
+        let key = dir.path().join("mine.dkey");
+        std::fs::write(&key, "24".repeat(16)).unwrap();
+        for (input, options, refused) in [
+            (
+                iso.as_path(),
+                json!({ "skip_probe": true, "delete_source": true }),
+                true,
+            ),
+            (
+                dir.path(),
+                json!({ "skip_probe": true, "recursive": true, "key": key }),
+                true,
+            ),
+            (iso.as_path(), json!({ "skip_probe": true }), false),
+            (iso.as_path(), json!({ "delete_source": true }), false),
+            (
+                dir.path(),
+                json!({ "skip_probe": true, "recursive": true }),
+                false,
+            ),
+            (
+                iso.as_path(),
+                json!({ "skip_probe": true, "key": key }),
+                false,
+            ),
+        ] {
+            let req = json!({ "operation": "ps3.decrypt", "input": input, "options": options });
+            let res = run_json(&req.to_string(), CancelToken::new()).await;
+            assert_eq!(
+                res.status == RunStatus::InvalidArgument.as_i32(),
+                refused,
+                "{options}: {res:?}"
+            );
+            if refused {
+                assert!(res.message.contains("--skip-probe"), "{res:?}");
+            }
+            assert!(iso.exists() && key.exists());
+            assert!(!dir.path().join("game.decrypted.iso").exists());
+        }
     }
 }

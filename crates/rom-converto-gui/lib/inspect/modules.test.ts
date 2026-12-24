@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { kindModules } from "./index";
-import { formatBytes } from "./shared";
+import { discContentRom, formatBytes } from "./shared";
 import type { InfoKind, InfoOf } from "./types";
+import type { DiscContent } from "~/types";
 
 function fixture<K extends InfoKind>(info: Partial<InfoOf<K>> & { kind: K }): InfoOf<K> {
 	return info as InfoOf<K>;
@@ -47,6 +48,35 @@ const fixtures: Partial<{ [K in InfoKind]: InfoOf<K> }> = {
 		physical_bytes: 2048,
 		nca_names: ["test.nca"],
 		full: null,
+	}),
+	nup: fixture({
+		kind: "nup",
+		platform: "Switch 1",
+		file_size: 2048,
+		packages: [
+			{
+				kind: "base",
+				program_id: "0100AAAA00BBB000",
+				addon_id: null,
+				version: 0,
+				display_version: "1.0.0",
+				name: "Test",
+				publisher: null,
+				file_count: 3,
+				logical_size: 4096,
+				raw_files: 1,
+				zstd_files: 2,
+			},
+		],
+		icon: null,
+	}),
+	nxar: fixture({
+		kind: "nxar",
+		platform: "Switch 2",
+		file_size: 2048,
+		apps: [{ id: "0400AAAA00BBB000", platform: "Switch 2", title: "Test", publisher: null }],
+		snapshots: [],
+		icon: null,
 	}),
 	wup: fixture({
 		kind: "wup",
@@ -148,4 +178,37 @@ describe("kindModules", () => {
 			}
 		});
 	}
+});
+
+describe("ctr", () => {
+	it("shows the CIA title version and leaves it out for a cart", () => {
+		const ctr = kindModules.ctr!;
+		const base = { ...fixtures.ctr!, bundled_titles: [], ncsd_partitions: [], cia_contents: [] };
+		const cia = fixture({ ...base, title_version: 1042 });
+		expect(ctr.build(cia).rom).toContainEqual({ label: "Version", value: "v1042" });
+		const cart = fixture({ ...base, format: "ncsd", title_version: null });
+		expect(ctr.build(cart).rom?.map((field) => field.label)).not.toContain("Version");
+	});
+});
+
+describe("discContentRom", () => {
+	it("lists the PS3 disc details of a CHD", () => {
+		const content = {
+			kind: "ps3",
+			title: "TEST GAME",
+			title_id: "BLES00000",
+			version: "01.00",
+			region: "Europe",
+			size_bytes: 1024,
+			encrypted: null,
+		} as unknown as DiscContent;
+		expect(discContentRom(content)).toEqual(
+			expect.arrayContaining([
+				{ label: "Title", value: "TEST GAME" },
+				{ label: "Title ID", value: "BLES00000" },
+				{ label: "Version", value: "01.00" },
+				{ label: "Region", value: "Europe" },
+			]),
+		);
+	});
 });

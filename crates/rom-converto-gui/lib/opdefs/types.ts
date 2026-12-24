@@ -14,6 +14,8 @@ export interface StagedItem {
 	outExt: string;
 	// Staged as a folder (an op with a folder picker whose directory held no eligible files).
 	dir?: boolean;
+	// The dropped or picked folder this file was scanned from; unset for files added one by one.
+	sourceRoot?: string;
 }
 
 export type FieldKind =
@@ -157,6 +159,13 @@ export interface OpDef {
 	browseDirectory?: boolean;
 	// Input can be a file or a directory; DropZone offers both pickers.
 	browseAlsoDirectory?: boolean;
+	// false: a dropped folder is ignored instead of scanned for inputs.
+	scanFolders?: boolean;
+	// True while the input is a base folder (Merge Switch game folders): a
+	// dropped or browsed folder stages each immediate subfolder holding a
+	// matching file as one folder item, DropZone picks folders, and every item
+	// runs as its own job even when the def sets `buildArgsAll`.
+	subfolderItems?: (store: OpStore) => boolean;
 
 	// Fixed progress/cancel key for commands that hardcode one (cue, hash,
 	// dat, cdn). When absent each job gets a unique `job-<uuid>` key.
@@ -176,6 +185,8 @@ export interface OpDef {
 	verifyTooltip?: string;
 	showDryRun?: boolean;
 	actionNote: string;
+	// A message disables Run and Dry run; the op shows it itself (e.g. as a field note). null lets them run.
+	runBlocked?: (store: OpStore) => string | null;
 
 	// Runs after new items are staged (e.g. to adapt defaults to the input kind).
 	onStaged?: (store: OpStore, items: StagedItem[]) => void;
@@ -184,7 +195,8 @@ export interface OpDef {
 	deriveOutput?: (input: string, store: OpStore) => string;
 	buildArgs: (store: OpStore, item: StagedItem, taskId: string) => RunPayload;
 	// When set, all staged items build a single spec instead of one per item
-	// (e.g. merge, which combines every dropped file into one output).
+	// (e.g. merge, which combines every dropped file into one output). Read it
+	// through `combinedArgs`, which honours `subfolderItems`.
 	buildArgsAll?: (store: OpStore, items: StagedItem[], taskId: string) => RunPayload;
 	chips: (store: OpStore) => string;
 }
@@ -261,10 +273,37 @@ export function requestPath(args: RunPayload, field: "input" | "output"): string
 	return args.request[field] ?? "";
 }
 
+// Why the delete toggle is off, or "" when it is usable. `noOutputCheck` marks
+// pages whose verify toggle only hashes the output: the runner keeps every
+// original when verify_after runs on a format it cannot check.
+function deleteSourceBlock(store: OpStore, noOutputCheck: boolean): string {
+	if (noOutputCheck && store.verifyAfter) {
+		return "This format has no output check, so with Compute output hash on every original is kept. Turn it off to delete originals.";
+	}
+	return "";
+}
+
+export const deleteSourceField = (noOutputCheck = false): ToggleField => ({
+	kind: "toggle",
+	key: "deleteSource",
+	label: "Delete originals after success",
+	tooltip:
+		"Deletes each input, its track files, and a folder it leaves empty, after the output was written. Failed and skipped items keep their sources.",
+	disabled: (store) => !!deleteSourceBlock(store, noOutputCheck),
+	note: (store) => deleteSourceBlock(store, noOutputCheck),
+});
+
+// The scan root of a staged item travels with delete_source so the runner
+// prunes emptied folders only up to the folder the user dropped.
+export function withSourceRoot(args: RunPayload, item: StagedItem): RunPayload {
+	if (!args.request.options.delete_source || !item.sourceRoot) return args;
+	return { ...args, request: { ...args.request, options: { ...args.request.options, source_root: item.sourceRoot } } };
+}
+
 // The output/safety tail every write op puts in its RunOptions. `verify_after`
 // travels only for the ops that show the toggle, which are exactly the stores
-// carrying the field.
-export function commonOptions(store: OpStore): Partial<RunOptions> {
+// carrying the field. `delete_source` follows the same rule.
+export function commonOptions(store: OpStore, noOutputCheck = false): Partial<RunOptions> {
 	return {
 		on_conflict: store.onConflict,
 		skip_space_check: store.skipSpaceCheck,
@@ -274,12 +313,20 @@ export function commonOptions(store: OpStore): Partial<RunOptions> {
 		// ignored and the echo would lack --output-dir.
 		...(templateIsActive(store) ? { output_dir: store.outputDir || null } : {}),
 		...("verifyAfter" in store ? { verify_after: store.verifyAfter } : {}),
+		...("deleteSource" in store ? { delete_source: store.deleteSource && !deleteSourceBlock(store, noOutputCheck) } : {}),
 	};
 }
 
 // Turns a payload into its dry-run twin.
 export function dryRunArgs(args: RunPayload): RunPayload {
 	return { ...args, request: { ...args.request, dry_run: true } };
+}
+
+// The single spec every staged item folds into, or null when each item runs
+// as its own job.
+export function combinedArgs(def: OpDef, store: OpStore, items: StagedItem[], taskId: string): RunPayload | null {
+	if (!def.buildArgsAll || def.subfolderItems?.(store)) return null;
+	return def.buildArgsAll(store, items, taskId);
 }
 
 // The page's CLI echo has to match what queuing sends: a def with
@@ -293,8 +340,7 @@ export function pageEchoArgs(
 	sample: StagedItem,
 	taskId: string,
 ): RunPayload {
-	if (def.buildArgsAll) return def.buildArgsAll(store, items.length ? items : [sample], taskId);
-	return def.buildArgs(store, sample, taskId);
+	return combinedArgs(def, store, items.length ? items : [sample], taskId) ?? def.buildArgs(store, sample, taskId);
 }
 
 export function templateIsActive(store: OpStore): boolean {

@@ -7,9 +7,15 @@ import { basename } from "~/composables/useDerivedPath";
 import PrimaryButton from "~/components/ui/PrimaryButton.vue";
 import DryRunModal from "~/components/modals/DryRunModal.vue";
 import { outcomeConflicts, outcomeNote, type DryRunLine } from "~/lib/dry-run";
-import { dryRunArgs, opCommand, opProgressKey, requestPath } from "~/lib/opdefs/types";
+import {
+	combinedArgs,
+	dryRunArgs,
+	opCommand,
+	opProgressKey,
+	requestPath,
+	withSourceRoot,
+} from "~/lib/opdefs/types";
 import type { OpDef, OpStore, StagedItem } from "~/lib/opdefs/types";
-import { useToast } from "~/composables/useToast";
 import type { OrganizeData, RunOutcome } from "~/types";
 import { organizeDryRunLines } from "~/lib/organize-actions";
 
@@ -22,9 +28,9 @@ const props = defineProps<{
 const emit = defineEmits<{ enqueued: [] }>();
 
 const queue = useQueueStore();
-const { show: showToast } = useToast();
 
 const count = computed(() => props.items.length);
+const blocked = computed(() => !!props.def.runBlocked?.(props.store));
 const label = computed(() => (count.value > 0 ? `Add ${count.value} to queue` : "Nothing staged"));
 
 // Every job owns a unique task id, which is what the backend's cancel registry
@@ -38,20 +44,11 @@ function progressKeyFor(): string | undefined {
 	return opProgressKey(props.def, props.store);
 }
 
-// An explicit PS3 key file only applies to a single queued ISO; multiple
-// staged ISOs need per-disc .dkey files instead.
-function blockedByExplicitKey(): boolean {
-	if (props.def.storeId !== "ps3-decrypt" || !props.store.key || count.value <= 1) return false;
-	showToast("Explicit key needs a single ISO. Use per-disc .dkey files beside the inputs instead.", 3000);
-	return true;
-}
-
 function enqueue() {
-	if (!count.value) return;
-	if (blockedByExplicitKey()) return;
-	if (props.def.buildArgsAll) {
-		const taskId = taskIdFor();
-		const args = props.def.buildArgsAll(props.store, props.items, taskId);
+	if (!count.value || blocked.value) return;
+	const taskId = taskIdFor();
+	const args = combinedArgs(props.def, props.store, props.items, taskId);
+	if (args) {
 		queue.enqueue([
 			{
 				name: basename(requestPath(args, "output")) || `${count.value} files`,
@@ -76,7 +73,7 @@ function enqueue() {
 			name: item.name,
 			opLabel: props.def.opLabel,
 			command: opCommand(props.def, props.store),
-			args: props.def.buildArgs(props.store, item, taskId),
+			args: withSourceRoot(props.def.buildArgs(props.store, item, taskId), item),
 			taskId,
 			progressKey: progressKeyFor(),
 			chips: props.def.chips(props.store),
@@ -102,12 +99,11 @@ function isOrganizeData(data: unknown): data is OrganizeData {
 // rows, so every planned row is listed. The staged item's own summary line
 // above the plan keeps the runner's message and conflict state.
 async function dryRun() {
-	if (!count.value) return;
-	if (blockedByExplicitKey()) return;
+	if (!count.value || blocked.value) return;
 	const lines: DryRunLine[] = [];
 	let cmd = "";
-	if (props.def.buildArgsAll) {
-		const args = props.def.buildArgsAll(props.store, props.items, taskIdFor());
+	const args = combinedArgs(props.def, props.store, props.items, taskIdFor());
+	if (args) {
 		const command = opCommand(props.def, props.store);
 		cmd = buildCliCommand(args);
 		let note = "ok";
@@ -132,7 +128,7 @@ async function dryRun() {
 		return;
 	}
 	for (const item of props.items) {
-		const args = props.def.buildArgs(props.store, item, taskIdFor());
+		const args = withSourceRoot(props.def.buildArgs(props.store, item, taskIdFor()), item);
 		const command = opCommand(props.def, props.store);
 		if (!cmd) cmd = buildCliCommand(args);
 		let note = "ok";
@@ -170,8 +166,8 @@ async function dryRun() {
 
 <template>
 	<div class="rc-actions">
-		<PrimaryButton :disabled="count === 0" @click="enqueue">{{ label }}</PrimaryButton>
-		<PrimaryButton v-if="def.showDryRun !== false" variant="outlined" :disabled="count === 0" @click="dryRun">
+		<PrimaryButton :disabled="count === 0 || blocked" @click="enqueue">{{ label }}</PrimaryButton>
+		<PrimaryButton v-if="def.showDryRun !== false" variant="outlined" :disabled="count === 0 || blocked" @click="dryRun">
 			Dry run
 		</PrimaryButton>
 		<span class="rc-actions__note">{{ def.actionNote }}</span>

@@ -9,19 +9,27 @@ use super::models::{
     VerifyReport, VerifyVerdict, WupTitleInputOption,
 };
 use super::ops_misc::{
-    ctr_bundle, ctr_unbundle, cue_to_cso, cue_to_iso, ntr_decrypt, ntr_encrypt, nx_merge, nx_split,
+    ctr_bundle, ctr_unbundle, cue_to_cso, cue_to_iso, game_scan, ntr_decrypt, ntr_encrypt,
+    nx_decrypt_firmware, nx_extract, nx_merge, nx_split, patch_apply,
 };
 use super::ops_ms::{
     xbox_convert, xbox_extract, xenon_compress, xenon_convert, xenon_extract, xenon_verify,
 };
-use super::ops_sony::{ps3_decrypt, psp_extract, psp_to_iso, vita_extract};
+use super::ops_nx_pack::{derive_pack_path, derive_unpack_dir, nx_pack, nx_rebuild, nx_unpack};
+use super::ops_sony::{ps3_decrypt, psp_extract, psp_to_iso, psx_to_pbp, vita_extract};
+use super::organize::cdn::Platform;
 use super::organize::{FileIdentity, location_under_root, organize};
+use super::release::ReleaseScope;
 use super::{RUN_SCHEMA, invalid_arg, is_cancelled_error, planned_verb, record_verb};
 use crate::cso::{CsoCompressOptions, CsoFormat};
 use crate::disc::chd::error::ChdError;
 use crate::disc::chd::{ChdCodec, ChdOptions, DiscMode};
+use crate::nintendo::disc::convert::{
+    DiscConvertOptions, DiscFormat, convert_disc, derive_convert_path, detect_disc_format,
+};
 use crate::nintendo::disc::legacy::{ALL_MIGRATE_FORMATS, DOL_MIGRATE_FORMATS, MigrateOptions};
 use crate::nintendo::disc::rvz::RvzCompressOptions;
+use crate::nintendo::disc::wia::{WiaCompressOptions, WiaCompression};
 use crate::util::fs::{file_len, has_ext};
 use crate::util::verify::unverifiable;
 use crate::util::{
@@ -42,7 +50,12 @@ use std::time::Instant;
 /// walked file itself, or the archive member the run stages). Case-insensitive
 /// volumes treat names that differ only in case as one. An archive whose
 /// listing failed has no member to name, so it claims nothing.
-fn batch_output_key(op: &OpSpec, path: &Path, output_basis: &Path) -> Option<String> {
+fn batch_output_key(
+    op: &OpSpec,
+    options: &RunOptions,
+    path: &Path,
+    output_basis: &Path,
+) -> Option<String> {
     if !op.writes_output {
         return None;
     }
@@ -51,7 +64,7 @@ fn batch_output_key(op: &OpSpec, path: &Path, output_basis: &Path) -> Option<Str
         (None, Some(_)) if crate::util::is_archive_path(path) && output_basis == path => {
             return None;
         }
-        (None, Some(derive)) => derive(output_basis),
+        (None, Some(derive)) => derive(options, output_basis),
         (None, None) => return None,
     };
     Some(claim.to_string_lossy().to_lowercase())
@@ -59,7 +72,7 @@ fn batch_output_key(op: &OpSpec, path: &Path, output_basis: &Path) -> Option<Str
 
 /// The output of a directory-output child: the derived directory name for
 /// `input`, placed under `output_dir` when one is set.
-fn batch_dir_output(
+pub(crate) fn batch_dir_output(
     derive: fn(&Path) -> PathBuf,
     input: &Path,
     output_dir: Option<PathBuf>,
@@ -92,7 +105,7 @@ pub(crate) type OpFuture<'a> =
 /// it, the extensions a recursive run scans (`None` when the operation has
 /// no batch mode), what it needs of its input and output, and its handler.
 pub(crate) struct OpSpec {
-    name: &'static str,
+    pub(crate) name: &'static str,
     aliases: &'static [&'static str],
     batch_exts: Option<&'static [&'static str]>,
     /// Directory-output operations: the per-input output directory a
@@ -110,9 +123,7 @@ pub(crate) struct OpSpec {
     /// to detect two children writing the same output; the handler derives
     /// the same path when it runs. `None` for read-only operations and for
     /// directory-output operations, which claim `batch_output_dir` instead.
-    /// A format option that only renames the extension (cso/zso) is keyed
-    /// on the default, which cannot change who collides.
-    derive_output: Option<fn(&Path) -> PathBuf>,
+    derive_output: Option<fn(&RunOptions, &Path) -> PathBuf>,
     /// Bytes the output needs when the source file's own size is the wrong
     /// estimate: a decoded ISO, a source tree.
     required_bytes: Option<fn(&RunRequest, &Path) -> u64>,
@@ -128,7 +139,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(|basis: &Path| basis.with_extension("cso")),
+        derive_output: Some(|_, basis: &Path| basis.with_extension("cso")),
         run: |req, progress, cancel| Box::pin(cso_compress(req, progress, cancel)),
     },
     OpSpec {
@@ -139,7 +150,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(|basis: &Path| basis.with_extension("iso")),
+        derive_output: Some(|_, basis: &Path| basis.with_extension("iso")),
         run: |req, progress, cancel| Box::pin(cso_decompress(req, progress, cancel)),
     },
     OpSpec {
@@ -165,7 +176,7 @@ pub(crate) static OPS: &[OpSpec] = &[
                 .map(|info| info.uncompressed_size)
                 .unwrap_or_else(|_| file_len(source))
         }),
-        derive_output: Some(|basis: &Path| basis.with_extension("chd")),
+        derive_output: Some(|_, basis: &Path| basis.with_extension("chd")),
         run: |req, progress, cancel| Box::pin(cso_to_chd(req, progress, cancel)),
     },
     OpSpec {
@@ -176,7 +187,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(|basis: &Path| basis.with_extension("chd")),
+        derive_output: Some(|_, basis: &Path| basis.with_extension("chd")),
         run: |req, progress, cancel| Box::pin(chd_compress(req, progress, cancel)),
     },
     OpSpec {
@@ -187,7 +198,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::disc::chd::migrated_chd_path),
+        derive_output: Some(|_, p| crate::disc::chd::migrated_chd_path(p)),
         run: |req, progress, cancel| Box::pin(chd_migrate(req, progress, cancel)),
     },
     OpSpec {
@@ -201,7 +212,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         // Only a collision key: the real extension depends on the CHD's
         // flavor, which the walk cannot read. Two inputs naming one basis
         // still collide on it.
-        derive_output: Some(std::path::Path::to_path_buf),
+        derive_output: Some(|_, p| p.to_path_buf()),
         run: |req, progress, cancel| Box::pin(chd_extract(req, progress, cancel)),
     },
     OpSpec {
@@ -227,7 +238,7 @@ pub(crate) static OPS: &[OpSpec] = &[
                 .map(|info| info.logical_bytes)
                 .unwrap_or_else(|_| file_len(source))
         }),
-        derive_output: Some(|basis: &Path| basis.with_extension("cso")),
+        derive_output: Some(|_, basis: &Path| basis.with_extension("cso")),
         run: |req, progress, cancel| Box::pin(chd_to_cso(req, progress, cancel)),
     },
     OpSpec {
@@ -238,18 +249,41 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::nintendo::disc::rvz::derive_rvz_path),
+        derive_output: Some(|_, p| crate::nintendo::disc::rvz::derive_rvz_path(p)),
         run: |req, progress, cancel| Box::pin(rvz_compress(req, progress, cancel)),
+    },
+    OpSpec {
+        name: "dol.convert",
+        aliases: &[],
+        batch_exts: Some(&["iso", "gcm", "rvz", "gcz"]),
+        input_exts: None,
+        batch_output_dir: None,
+        writes_output: true,
+        required_bytes: Some(convert_required_bytes),
+        derive_output: Some(|o, p| {
+            derive_convert_path(
+                p,
+                o.format
+                    .as_deref()
+                    .and_then(|format| format.parse().ok())
+                    .unwrap_or(DiscFormat::Iso),
+            )
+        }),
+        run: |req, progress, cancel| {
+            Box::pin(disc_convert(req, progress, cancel, DOL_MIGRATE_FORMATS))
+        },
     },
     OpSpec {
         name: "dol.decompress",
         aliases: &[],
-        batch_exts: Some(&["rvz"]),
+        batch_exts: Some(&["rvz", "gcz"]),
         input_exts: None,
         batch_output_dir: None,
         writes_output: true,
-        required_bytes: None,
-        derive_output: Some(crate::nintendo::disc::rvz::derive_disc_path),
+        required_bytes: Some(|_, source| {
+            crate::nintendo::disc::input::disc_size_of(source).unwrap_or_else(|_| file_len(source))
+        }),
+        derive_output: Some(|_, p| derive_convert_path(p, DiscFormat::Iso)),
         run: |req, progress, cancel| Box::pin(rvz_decompress(req, progress, cancel)),
     },
     OpSpec {
@@ -260,7 +294,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::nintendo::disc::rvz::derive_rvz_path),
+        derive_output: Some(|_, p| crate::nintendo::disc::rvz::derive_rvz_path(p)),
         run: |req, progress, cancel| {
             Box::pin(migrate_disc(req, progress, cancel, DOL_MIGRATE_FORMATS))
         },
@@ -284,18 +318,41 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::nintendo::disc::rvz::derive_rvz_path),
+        derive_output: Some(|_, p| crate::nintendo::disc::rvz::derive_rvz_path(p)),
         run: |req, progress, cancel| Box::pin(rvz_compress(req, progress, cancel)),
+    },
+    OpSpec {
+        name: "rvl.convert",
+        aliases: &[],
+        batch_exts: Some(&["iso", "wbfs", "rvz", "gcz", "wia"]),
+        input_exts: None,
+        batch_output_dir: None,
+        writes_output: true,
+        required_bytes: Some(convert_required_bytes),
+        derive_output: Some(|o, p| {
+            derive_convert_path(
+                p,
+                o.format
+                    .as_deref()
+                    .and_then(|format| format.parse().ok())
+                    .unwrap_or(DiscFormat::Iso),
+            )
+        }),
+        run: |req, progress, cancel| {
+            Box::pin(disc_convert(req, progress, cancel, ALL_MIGRATE_FORMATS))
+        },
     },
     OpSpec {
         name: "rvl.decompress",
         aliases: &[],
-        batch_exts: Some(&["rvz"]),
+        batch_exts: Some(&["rvz", "gcz", "wia", "wbfs"]),
         input_exts: None,
         batch_output_dir: None,
         writes_output: true,
-        required_bytes: None,
-        derive_output: Some(crate::nintendo::disc::rvz::derive_disc_path),
+        required_bytes: Some(|_, source| {
+            crate::nintendo::disc::input::disc_size_of(source).unwrap_or_else(|_| file_len(source))
+        }),
+        derive_output: Some(|_, p| derive_convert_path(p, DiscFormat::Iso)),
         run: |req, progress, cancel| Box::pin(rvz_decompress(req, progress, cancel)),
     },
     OpSpec {
@@ -306,7 +363,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::nintendo::disc::rvz::derive_rvz_path),
+        derive_output: Some(|_, p| crate::nintendo::disc::rvz::derive_rvz_path(p)),
         run: |req, progress, cancel| {
             Box::pin(migrate_disc(req, progress, cancel, ALL_MIGRATE_FORMATS))
         },
@@ -330,7 +387,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::nintendo::disc::rvz::derive_rvz_path),
+        derive_output: Some(|_, p| crate::nintendo::disc::rvz::derive_rvz_path(p)),
         run: |req, progress, cancel| Box::pin(rvz_compress(req, progress, cancel)),
     },
     OpSpec {
@@ -341,7 +398,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::nintendo::disc::rvz::derive_disc_path),
+        derive_output: Some(|_, p| derive_convert_path(p, DiscFormat::Iso)),
         run: |req, progress, cancel| Box::pin(rvz_decompress(req, progress, cancel)),
     },
     OpSpec {
@@ -352,7 +409,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::nintendo::disc::rvz::derive_rvz_path),
+        derive_output: Some(|_, p| crate::nintendo::disc::rvz::derive_rvz_path(p)),
         run: |req, progress, cancel| {
             Box::pin(migrate_disc(req, progress, cancel, ALL_MIGRATE_FORMATS))
         },
@@ -365,7 +422,11 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(|basis: &Path| basis.with_extension("cia")),
+        derive_output: Some(|_, basis: &Path| {
+            let mut name = basis.file_name().unwrap_or_default().to_os_string();
+            name.push(".cia");
+            basis.with_file_name(name)
+        }),
         run: |req, progress, cancel| Box::pin(ctr_cdn_to_cia(req, progress, cancel)),
     },
     OpSpec {
@@ -387,7 +448,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::nintendo::ctr::derive_decrypted_path),
+        derive_output: Some(|_, p| crate::nintendo::ctr::derive_decrypted_path(p)),
         run: |req, progress, cancel| Box::pin(ctr_decrypt(req, progress, cancel)),
     },
     OpSpec {
@@ -398,7 +459,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::nintendo::ctr::derive_encrypted_path),
+        derive_output: Some(|_, p| crate::nintendo::ctr::derive_encrypted_path(p)),
         run: |req, progress, cancel| Box::pin(ctr_encrypt(req, progress, cancel)),
     },
     OpSpec {
@@ -408,8 +469,16 @@ pub(crate) static OPS: &[OpSpec] = &[
         input_exts: None,
         batch_output_dir: None,
         writes_output: true,
-        required_bytes: None,
-        derive_output: Some(crate::nintendo::ctr::z3ds::derive_compressed_path),
+        // A decrypt stages the decrypted ROM (about 1x input) beside the
+        // compressed scratch.
+        required_bytes: Some(|req, source| {
+            if req.options.decrypt == Some(true) {
+                2 * file_len(source)
+            } else {
+                file_len(source)
+            }
+        }),
+        derive_output: Some(|_, p| crate::nintendo::ctr::z3ds::derive_compressed_path(p)),
         run: |req, progress, cancel| Box::pin(ctr_compress(req, progress, cancel)),
     },
     OpSpec {
@@ -420,7 +489,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::nintendo::ctr::z3ds::derive_decompressed_path),
+        derive_output: Some(|_, p| crate::nintendo::ctr::z3ds::derive_decompressed_path(p)),
         run: |req, progress, cancel| Box::pin(ctr_decompress(req, progress, cancel)),
     },
     OpSpec {
@@ -434,7 +503,7 @@ pub(crate) static OPS: &[OpSpec] = &[
             crate::nintendo::ctr::convert::converted_size(source, req.options.trim.unwrap_or(false))
                 .unwrap_or_else(|_| file_len(source))
         }),
-        derive_output: Some(crate::nintendo::ctr::convert::derive_converted_path),
+        derive_output: Some(|_, p| crate::nintendo::ctr::convert::derive_converted_path(p)),
         run: |req, progress, cancel| Box::pin(ctr_convert(req, progress, cancel)),
     },
     OpSpec {
@@ -478,7 +547,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::nintendo::nx::derive_compressed_path),
+        derive_output: Some(|_, p| crate::nintendo::nx::derive_compressed_path(p)),
         run: |req, progress, cancel| Box::pin(nx_compress(req, progress, cancel)),
     },
     OpSpec {
@@ -489,7 +558,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::nintendo::nx::derive_decompressed_path),
+        derive_output: Some(|_, p| crate::nintendo::nx::derive_decompressed_path(p)),
         run: |req, progress, cancel| Box::pin(nx_decompress(req, progress, cancel)),
     },
     OpSpec {
@@ -500,19 +569,36 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::nintendo::nx::derive_decrypted_path),
+        derive_output: Some(|_, p| crate::nintendo::nx::derive_decrypted_path(p)),
         run: |req, progress, cancel| Box::pin(nx_decrypt(req, progress, cancel)),
+    },
+    OpSpec {
+        name: "nx.decrypt_firmware",
+        aliases: &[],
+        batch_exts: None,
+        input_exts: None,
+        batch_output_dir: None,
+        writes_output: true,
+        required_bytes: Some(|_, source| {
+            crate::nintendo::nx::firmware::list_firmware(source, &CancelToken::new())
+                .map(|listing| listing.nca_bytes())
+                .unwrap_or_else(|_| file_len(source))
+        }),
+        derive_output: None,
+        run: |req, progress, cancel| Box::pin(nx_decrypt_firmware(req, progress, cancel)),
     },
     OpSpec {
         name: "nx.verify",
         aliases: &[],
-        batch_exts: Some(&["nsp", "xci", "nca", "nsz", "xcz", "ncz", "dnsp", "dxci"]),
+        batch_exts: Some(&[
+            "nsp", "xci", "nca", "nsz", "xcz", "ncz", "dnsp", "dxci", "nup", "nx",
+        ]),
         input_exts: None,
         batch_output_dir: None,
         writes_output: false,
         derive_output: None,
         required_bytes: None,
-        run: |req, progress, cancel| Box::pin(nx_verify(req, progress, cancel)),
+        run: |req, progress, cancel| Box::pin(nx_verify(req, "nx.verify", progress, cancel)),
     },
     OpSpec {
         name: "wup.compress",
@@ -522,8 +608,38 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::nintendo::wup::derive_wua_path),
+        derive_output: Some(|_, p| crate::nintendo::wup::derive_wua_path(p)),
         run: |req, progress, cancel| Box::pin(wup_compress(req, progress, cancel)),
+    },
+    OpSpec {
+        name: "wup.cdn_to_wua",
+        aliases: &["wup.cdn-to-wua"],
+        batch_exts: None,
+        input_exts: None,
+        batch_output_dir: None,
+        writes_output: true,
+        required_bytes: None,
+        derive_output: Some(|_, basis: &Path| {
+            let mut name = basis.file_name().unwrap_or_default().to_os_string();
+            name.push(".wua");
+            basis.with_file_name(name)
+        }),
+        run: |req, progress, cancel| Box::pin(wup_cdn_to_wua(req, progress, cancel)),
+    },
+    OpSpec {
+        name: "rvl.cdn_to_wad",
+        aliases: &["rvl.cdn-to-wad"],
+        batch_exts: None,
+        input_exts: None,
+        batch_output_dir: None,
+        writes_output: true,
+        required_bytes: None,
+        derive_output: Some(|_, basis: &Path| {
+            let mut name = basis.file_name().unwrap_or_default().to_os_string();
+            name.push(".wad");
+            basis.with_file_name(name)
+        }),
+        run: |req, progress, cancel| Box::pin(rvl_cdn_to_wad(req, progress, cancel)),
     },
     OpSpec {
         name: "wup.decrypt",
@@ -564,7 +680,7 @@ pub(crate) static OPS: &[OpSpec] = &[
                     .unwrap_or_else(|_| file_len(source))
             }
         }),
-        derive_output: Some(|basis: &Path| basis.with_extension("wux")),
+        derive_output: Some(|_, basis: &Path| basis.with_extension("wux")),
         run: |req, progress, cancel| Box::pin(wup_to_wux(req, progress, cancel)),
     },
     OpSpec {
@@ -578,7 +694,7 @@ pub(crate) static OPS: &[OpSpec] = &[
             crate::nintendo::wup::disc::logical_disc_size(source)
                 .unwrap_or_else(|_| file_len(source))
         }),
-        derive_output: Some(|basis: &Path| basis.with_extension("wud")),
+        derive_output: Some(|_, basis: &Path| basis.with_extension("wud")),
         run: |req, progress, cancel| Box::pin(wup_to_wud(req, progress, cancel)),
     },
     OpSpec {
@@ -600,7 +716,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(|basis: &Path| basis.with_extension("iso")),
+        derive_output: Some(|_, basis: &Path| basis.with_extension("iso")),
         run: |req, progress, cancel| Box::pin(cue_to_iso(req, progress, cancel)),
     },
     OpSpec {
@@ -611,7 +727,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(|basis: &Path| basis.with_extension("cso")),
+        derive_output: Some(|_, basis: &Path| basis.with_extension("cso")),
         run: |req, progress, cancel| Box::pin(cue_to_cso(req, progress, cancel)),
     },
     OpSpec {
@@ -622,7 +738,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::nintendo::ntr::derive_encrypted_path),
+        derive_output: Some(|_, p| crate::nintendo::ntr::derive_encrypted_path(p)),
         run: |req, progress, cancel| Box::pin(ntr_encrypt(req, progress, cancel)),
     },
     OpSpec {
@@ -633,7 +749,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::nintendo::ntr::derive_decrypted_path),
+        derive_output: Some(|_, p| crate::nintendo::ntr::derive_decrypted_path(p)),
         run: |req, progress, cancel| Box::pin(ntr_decrypt(req, progress, cancel)),
     },
     OpSpec {
@@ -643,9 +759,26 @@ pub(crate) static OPS: &[OpSpec] = &[
         input_exts: None,
         batch_output_dir: None,
         writes_output: true,
-        derive_output: None,
+        derive_output: Some(|o, p| {
+            let ext = match o.format.as_deref() {
+                Some("xci") => "xci",
+                _ => "nsp",
+            };
+            crate::nintendo::nx::derive_merged_path(p, ext)
+        }),
         required_bytes: None,
         run: |req, progress, cancel| Box::pin(nx_merge(req, progress, cancel)),
+    },
+    OpSpec {
+        name: "nx.extract",
+        aliases: &[],
+        batch_exts: None,
+        input_exts: Some(super::ops_misc::EXTRACT_EXTS),
+        batch_output_dir: None,
+        writes_output: true,
+        derive_output: None,
+        required_bytes: None,
+        run: |req, progress, cancel| Box::pin(nx_extract(req, progress, cancel)),
     },
     OpSpec {
         name: "nx.split",
@@ -659,6 +792,86 @@ pub(crate) static OPS: &[OpSpec] = &[
         run: |req, progress, cancel| Box::pin(nx_split(req, progress, cancel)),
     },
     OpSpec {
+        name: "nx.pack",
+        aliases: &[],
+        batch_exts: None,
+        input_exts: None,
+        batch_output_dir: None,
+        writes_output: true,
+        derive_output: Some(derive_pack_path),
+        required_bytes: Some(pack_required_bytes),
+        run: |req, progress, cancel| {
+            Box::pin(nx_pack(
+                req,
+                crate::nintendo::nx::Platform::Switch1,
+                progress,
+                cancel,
+            ))
+        },
+    },
+    OpSpec {
+        name: "nx.unpack",
+        aliases: &[],
+        batch_exts: Some(&["nup", "nx"]),
+        input_exts: None,
+        batch_output_dir: Some(derive_unpack_dir),
+        writes_output: true,
+        derive_output: None,
+        required_bytes: None,
+        run: |req, progress, cancel| Box::pin(nx_unpack(req, "nx.unpack", progress, cancel)),
+    },
+    OpSpec {
+        name: "nx.rebuild",
+        aliases: &[],
+        batch_exts: None,
+        input_exts: Some(&["nx"]),
+        batch_output_dir: None,
+        writes_output: true,
+        derive_output: None,
+        required_bytes: None,
+        run: |req, progress, cancel| Box::pin(nx_rebuild(req, progress, cancel)),
+    },
+    OpSpec {
+        name: "nx2.pack",
+        aliases: &[],
+        batch_exts: None,
+        input_exts: None,
+        batch_output_dir: None,
+        writes_output: true,
+        derive_output: Some(derive_pack_path),
+        required_bytes: Some(pack_required_bytes),
+        run: |req, progress, cancel| {
+            Box::pin(nx_pack(
+                req,
+                crate::nintendo::nx::Platform::Switch2,
+                progress,
+                cancel,
+            ))
+        },
+    },
+    OpSpec {
+        name: "nx2.unpack",
+        aliases: &[],
+        batch_exts: Some(&["nup", "nx"]),
+        input_exts: None,
+        batch_output_dir: Some(derive_unpack_dir),
+        writes_output: true,
+        derive_output: None,
+        required_bytes: None,
+        run: |req, progress, cancel| Box::pin(nx_unpack(req, "nx2.unpack", progress, cancel)),
+    },
+    OpSpec {
+        name: "nx2.verify",
+        aliases: &[],
+        batch_exts: Some(&["nup", "nx"]),
+        input_exts: None,
+        batch_output_dir: None,
+        writes_output: false,
+        derive_output: None,
+        required_bytes: None,
+        run: |req, progress, cancel| Box::pin(nx_verify(req, "nx2.verify", progress, cancel)),
+    },
+    OpSpec {
         name: "ps3.decrypt",
         aliases: &[],
         batch_exts: Some(&["iso"]),
@@ -666,7 +879,7 @@ pub(crate) static OPS: &[OpSpec] = &[
         batch_output_dir: None,
         writes_output: true,
         required_bytes: None,
-        derive_output: Some(crate::sony::ps3::derive_decrypted_path),
+        derive_output: Some(|_, p| crate::sony::ps3::derive_decrypted_path(p)),
         run: |req, progress, cancel| Box::pin(ps3_decrypt(req, progress, cancel)),
     },
     OpSpec {
@@ -690,6 +903,17 @@ pub(crate) static OPS: &[OpSpec] = &[
         derive_output: None,
         required_bytes: None,
         run: |req, progress, cancel| Box::pin(psp_extract(req, progress, cancel)),
+    },
+    OpSpec {
+        name: "psx.to_pbp",
+        aliases: &["psx.to-pbp"],
+        batch_exts: None,
+        input_exts: Some(&["cue", "chd", "m3u"]),
+        batch_output_dir: None,
+        writes_output: true,
+        derive_output: None,
+        required_bytes: None,
+        run: |req, progress, cancel| Box::pin(psx_to_pbp(req, progress, cancel)),
     },
     OpSpec {
         name: "vita.extract",
@@ -777,6 +1001,17 @@ pub(crate) static OPS: &[OpSpec] = &[
         derive_output: None,
         required_bytes: None,
         run: |req, progress, cancel| Box::pin(xenon_verify(req, progress, cancel)),
+    },
+    OpSpec {
+        name: "patch.apply",
+        aliases: &[],
+        batch_exts: None,
+        input_exts: None,
+        batch_output_dir: None,
+        writes_output: true,
+        derive_output: None,
+        required_bytes: None,
+        run: |req, progress, cancel| Box::pin(patch_apply(req, progress, cancel)),
     },
     OpSpec {
         name: "playlist.write",
@@ -895,6 +1130,22 @@ fn inputs_total_len(req: &RunRequest) -> u64 {
         .sum()
 }
 
+/// Bytes a pack reads: every input file, or every file under an input folder.
+fn pack_required_bytes(req: &RunRequest, source: &Path) -> u64 {
+    if let Some(inputs) = &req.options.inputs {
+        inputs
+            .iter()
+            .map(|input| match input {
+                WupTitleInputOption::Path(path) | WupTitleInputOption::Object { path, .. } => {
+                    input_size(path)
+                }
+            })
+            .sum()
+    } else {
+        input_size(source)
+    }
+}
+
 impl OpSpec {
     fn input_exts(&self) -> &'static [&'static str] {
         self.input_exts.or(self.batch_exts).unwrap_or(&[])
@@ -916,8 +1167,23 @@ pub(crate) fn operation_names() -> &'static [&'static str] {
     NAMES.as_slice()
 }
 
+/// The console whose keys `operation` (a canonical op name) uses, so a
+/// `keys` file holding only another console's keys is refused.
+pub(crate) fn console_of(operation: &str) -> Option<crate::keys::console::Console> {
+    use crate::keys::console::Console;
+    match operation.split_once('.')?.0 {
+        "ctr" => Some(Console::N3ds),
+        "ntr" => Some(Console::Nds),
+        "rvl" | "rvz" => Some(Console::Wii),
+        "wup" => Some(Console::WiiU),
+        "psp" | "psx" => Some(Console::Psp),
+        "xenon" => Some(Console::Xbox360),
+        _ => None,
+    }
+}
+
 pub(crate) async fn run_single_request(
-    req: RunRequest,
+    mut req: RunRequest,
     progress: &dyn ProgressReporter,
     cancel: CancelToken,
 ) -> Result<RunResponse> {
@@ -925,7 +1191,73 @@ pub(crate) async fn run_single_request(
         let other = &req.operation;
         return Err(invalid_arg(format!("unknown operation {other:?}")));
     };
-    (op.run)(req, progress, cancel).await
+    if op.name == "info"
+        && let Some(note) =
+            crate::keys::console::reroute_disc_key(&mut req.options.keys, &mut req.options.key)
+    {
+        progress.warn(&note);
+    }
+    // nx and nx2 operations use only the Switch keyset: their own loader
+    // finds it, and a dry run plans past a missing one.
+    if !op.name.starts_with("nx.") && !op.name.starts_with("nx2.") {
+        let keys = req.options.keys.clone();
+        let basis = req
+            .ctx
+            .key_basis
+            .clone()
+            .or_else(|| req.input.clone())
+            .or_else(|| first_wup_input(&req));
+        // These read whatever the input turns out to be, Switch titles too.
+        let takes_prod_keys = matches!(
+            op.name
+                .split_once('.')
+                .map_or(op.name, |(family, _)| family),
+            "organize" | "info" | "dat"
+        );
+        let ignored = tokio::task::spawn_blocking(move || {
+            use crate::keys::console::{prepare_any_noted, prepare_noted};
+            if takes_prod_keys {
+                prepare_any_noted(keys.as_deref(), basis.as_deref())
+            } else {
+                prepare_noted(keys.as_deref(), basis.as_deref(), console_of(op.name))
+            }
+        })
+        .await??;
+        if let Some(note) = ignored
+            && req
+                .ctx
+                .key_notes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(note.clone())
+        {
+            progress.warn(&note);
+        }
+    }
+    if req.options.delete_source != Some(true) {
+        return (op.run)(req, progress, cancel).await;
+    }
+    // A queue of single runs reaches each split part after the first
+    // part's run deleted the set.
+    if let Some(input) = &req.input
+        && super::release::is_released_part(input)
+    {
+        let reason = super::release::RELEASED_PART;
+        return Ok(skipped_already_done(input, op.name, reason, &reason));
+    }
+    req.ctx.output_claim = Some(Default::default());
+    let release = req.clone();
+    let mut response = (op.run)(req, progress, cancel.clone()).await?;
+    super::release::release_after(
+        &release,
+        op.name,
+        op.input_exts(),
+        &mut response,
+        progress,
+        &cancel,
+    )
+    .await?;
+    Ok(response)
 }
 
 pub(crate) async fn run_batch_request(
@@ -960,13 +1292,101 @@ pub(crate) async fn run_batch_request(
         return run_single_request(req, progress, cancel).await;
     }
     // A CDN dump is a tree of title directories, not of files, so its batch
-    // form enumerates the subdirectories instead of scanning for extensions.
-    let (files, wanted) = if op.name == "ctr.cdn_to_cia" {
-        let files = cdn_content_dirs(&root)?
-            .into_iter()
-            .map(crate::util::CollectedInput::plain)
-            .collect::<Vec<_>>();
-        (files, "title directories".to_string())
+    // form enumerates the subdirectories instead of scanning for extensions,
+    // plus the archives beside them that each hold a title.
+    let (files, wanted) = if super::organize::cdn::op_platform(op.name).is_some() {
+        let scan_root = root.clone();
+        let scan_cancel = cancel.clone();
+        let files = tokio::task::spawn_blocking(move || -> Result<Vec<_>> {
+            let mut files = immediate_subdirs(&scan_root)?
+                .into_iter()
+                .map(crate::util::CollectedInput::plain)
+                .collect::<Vec<_>>();
+            let archives = crate::util::fs::collect_files_with_exts(
+                &scan_root,
+                crate::util::ARCHIVE_EXTS,
+                Some(1),
+                &scan_cancel,
+            )
+            .with_context(|| format!("scanning {}", scan_root.display()))?;
+            // An archive's basis is the folder it stands for, so `Game.zip`
+            // and `Game/` claim the same output.
+            files.extend(
+                archives
+                    .into_iter()
+                    .filter(|path| {
+                        crate::util::archive::kind_of(path).is_some()
+                            && !crate::util::archive::is_rar_continuation(path)
+                    })
+                    .map(|path| crate::util::CollectedInput {
+                        output_basis: path.with_file_name(crate::util::archive::strip_archive_ext(
+                            path.file_name().unwrap_or_default(),
+                        )),
+                        path,
+                        selection: None,
+                        unreadable: None,
+                    }),
+            );
+            Ok(files)
+        })
+        .await??;
+        (files, "title directories or archives".to_string())
+    } else if op.name == "nx.merge" {
+        // Each game is a folder of its base, updates and DLC, so the batch
+        // enumerates game folders; max_depth applies inside each game.
+        if req.options.inputs.is_some() {
+            return Err(invalid_arg("inputs cannot be combined with recursive"));
+        }
+        let scan_root = root.clone();
+        let output_dir = req.options.output_dir.clone();
+        let max_depth = req.options.max_depth;
+        let scan_cancel = cancel.clone();
+        let files = tokio::task::spawn_blocking(move || -> Result<Vec<_>> {
+            // An output directory inside the base holds merged outputs, not
+            // a game. One that does not exist yet cannot be a subfolder.
+            let output_dir = output_dir.and_then(|dir| FileIdentity::probe(&dir).ok());
+            let scan = game_scan(max_depth);
+            let mut games = Vec::new();
+            for dir in immediate_subdirs(&scan_root)? {
+                // A link could point anywhere, the base's own parent included.
+                if dir.is_symlink()
+                    || (output_dir.is_some() && FileIdentity::probe(&dir).ok() == output_dir)
+                {
+                    continue;
+                }
+                // An NSP or XCI by name makes a game without opening any
+                // archive; otherwise only an archive that holds one does.
+                let found = crate::util::fs::collect_files_with_exts(
+                    &dir,
+                    scan.exts,
+                    scan.max_depth,
+                    &scan_cancel,
+                )
+                .and_then(|plain| {
+                    if !plain.is_empty() {
+                        return Ok(true);
+                    }
+                    crate::util::collect_input_entries(&dir, &scan, &scan_cancel)
+                        .map(|entries| entries.iter().any(|entry| entry.unreadable.is_none()))
+                });
+                match found {
+                    Ok(true) => games.push(crate::util::CollectedInput::plain(dir)),
+                    Ok(false) => {}
+                    Err(_) if scan_cancel.is_cancelled() => return Err(Cancelled.into()),
+                    // A folder the run cannot read is skipped, not a game
+                    // that fails.
+                    Err(err) => games.push(crate::util::CollectedInput {
+                        output_basis: dir.clone(),
+                        path: dir,
+                        selection: None,
+                        unreadable: Some(err.to_string()),
+                    }),
+                }
+            }
+            Ok(games)
+        })
+        .await??;
+        (files, "game folders with NSP or XCI files".to_string())
     } else if op.name == "hash" {
         // Hashing is the CLI's plain digest walk: every file hashes as
         // itself, and an archive through the member the hash operation
@@ -1036,16 +1456,23 @@ pub(crate) async fn run_batch_request(
         && !req.dry_run
         && !req.options.skip_space_check.unwrap_or(false)
     {
-        let required = files
-            .iter()
-            .filter(|p| p.unreadable.is_none())
-            .map(|p| {
-                op.required_bytes
-                    .map_or_else(|| file_len(&p.path), |estimate| estimate(&req, &p.path))
-            })
-            .sum();
+        let mut required = 0;
+        for entry in files.iter().filter(|entry| entry.unreadable.is_none()) {
+            required += required_bytes(op, &req, &entry.path).await;
+        }
         preflight_space(req.options.output_dir.as_deref().unwrap_or(&root), required)?;
     }
+    // Children inherit the scope through `req.clone()`: a bin two sheets
+    // share goes with the last of them, and emptied folders are pruned once
+    // every child ran.
+    let release = match req.options.delete_source {
+        Some(true) => Some(std::sync::Arc::new(ReleaseScope::batch(
+            &root,
+            files.iter().map(|collected| collected.path.as_path()),
+        )?)),
+        _ => None,
+    };
+    req.ctx.release = release.clone();
 
     let started = Instant::now();
     progress.batch_start(
@@ -1073,11 +1500,13 @@ pub(crate) async fn run_batch_request(
         let plain_keys: std::collections::HashSet<String> = files
             .iter()
             .filter(|collected| !crate::util::is_archive_path(&collected.path))
-            .filter_map(|collected| batch_output_key(op, &collected.path, &collected.output_basis))
+            .filter_map(|collected| {
+                batch_output_key(op, &req.options, &collected.path, &collected.output_basis)
+            })
             .collect();
         let (late, mut ordered): (Vec<_>, Vec<_>) = files.into_iter().partition(|collected| {
             crate::util::is_archive_path(&collected.path)
-                && batch_output_key(op, &collected.path, &collected.output_basis)
+                && batch_output_key(op, &req.options, &collected.path, &collected.output_basis)
                     .is_some_and(|key| plain_keys.contains(&key))
         });
         ordered.extend(late);
@@ -1134,7 +1563,7 @@ pub(crate) async fn run_batch_request(
                 let input = guarded(&collected.path).expect("walked inputs are guarded");
                 let basis = guarded(&collected.output_basis).expect("output bases are guarded");
                 let own = basis.to_string_lossy().to_lowercase();
-                batch_output_key(op, &input, &basis)
+                batch_output_key(op, &req.options, &input, &basis)
                     .map(|key| {
                         batch_destination(
                             &key,
@@ -1193,11 +1622,14 @@ pub(crate) async fn run_batch_request(
     // once read, a later same-format child may write over them.
     let mut consumed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut unreadable_skips = 0usize;
+    // A cancel still prunes the folders the finished children emptied.
+    let mut stopped = None;
     for collected in files {
         let input = collected.path;
         let selection = collected.selection;
         if cancel.is_cancelled() {
-            return Err(Cancelled.into());
+            stopped = Some(Cancelled.into());
+            break;
         }
         // An archive the walk could not list, and whose name claims no
         // scanned extension, is a skipped row for an operation that writes
@@ -1225,6 +1657,33 @@ pub(crate) async fn run_batch_request(
             progress.batch_advance(file_len(&input));
             continue;
         }
+        // A file an earlier child deleted with its own set (a split part,
+        // a track its sheet covered) was converted with that set.
+        if let Some(scope) = &release
+            && scope.is_released(&input).await
+        {
+            let reason = if req.dry_run {
+                super::release::PLANNED_PART
+            } else {
+                super::release::RELEASED_PART
+            };
+            let record = ReportRecord::new(ReportRecordInput {
+                input_path: input.display().to_string(),
+                output_path: String::new(),
+                operation: planned_verb(&req.operation, req.dry_run),
+                status: FileStatus::Skipped,
+                input_bytes: 0,
+                output_bytes: 0,
+                elapsed_ms: 0,
+                error: Some(reason.to_string()),
+            });
+            progress.row(&RunRow::Record(record.clone()));
+            records.push(record);
+            progress.batch_advance(0);
+            continue;
+        }
+        // Read before the child runs: a deleted source has no size after.
+        let input_len = file_len(&input);
         let mut new_records = Vec::new();
         let guard_input = guarded(&input);
         let guard_basis = guarded(&collected.output_basis);
@@ -1232,6 +1691,7 @@ pub(crate) async fn run_batch_request(
             .then(|| {
                 batch_output_key(
                     op,
+                    &req.options,
                     guard_input.as_deref().unwrap_or(&input),
                     guard_basis.as_deref().unwrap_or(&collected.output_basis),
                 )
@@ -1343,8 +1803,14 @@ pub(crate) async fn run_batch_request(
                             new_records.append(&mut response.records);
                         }
                     }
-                    Err(_) if cancel.is_cancelled() => return Err(Cancelled.into()),
-                    Err(err) if is_cancelled_error(&err) => return Err(err),
+                    Err(_) if cancel.is_cancelled() => {
+                        stopped = Some(Cancelled.into());
+                        break;
+                    }
+                    Err(err) if is_cancelled_error(&err) => {
+                        stopped = Some(err);
+                        break;
+                    }
                     // An existing output under `on_conflict error` skips that file and
                     // leaves the run passing, the way the CLI's batches always did.
                     Err(err) if OutputExists::in_chain(&err) => {
@@ -1384,7 +1850,13 @@ pub(crate) async fn run_batch_request(
             progress.row(&RunRow::Record(record.clone()));
             records.push(record);
         }
-        progress.batch_advance(file_len(&input));
+        progress.batch_advance(input_len);
+    }
+    if let Some(scope) = &release {
+        scope.finish(progress).await?;
+    }
+    if let Some(err) = stopped {
+        return Err(err);
     }
 
     let totals = totals_for_records(&records, elapsed_ms(started));
@@ -1415,9 +1887,11 @@ pub(crate) async fn run_batch_request(
     })
 }
 
-/// The CDN title directories of a recursive `ctr.cdn_to_cia` run: every
-/// immediate subdirectory of `root` that is not OS junk.
-fn cdn_content_dirs(root: &Path) -> Result<Vec<PathBuf>> {
+/// Every immediate subdirectory of `root` that is not OS junk, sorted: the
+/// CDN title directories of a recursive `ctr.cdn_to_cia`, `wup.cdn_to_wua`
+/// or `rvl.cdn_to_wad` run and the game folder candidates of a recursive
+/// `nx.merge` run.
+fn immediate_subdirs(root: &Path) -> Result<Vec<PathBuf>> {
     let mut dirs = std::fs::read_dir(root)
         .with_context(|| format!("scanning {}", root.display()))?
         .flatten()
@@ -1445,6 +1919,7 @@ pub(crate) async fn cso_compress(
         progress,
         &req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| basis.with_extension(format.extension()),
             operation: "cso.compress",
@@ -1475,6 +1950,7 @@ pub(crate) async fn cso_decompress(
         progress,
         &req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| basis.with_extension("iso"),
             operation: "cso.decompress",
@@ -1496,7 +1972,7 @@ pub(crate) async fn cso_verify(
     cancel: CancelToken,
 ) -> Result<RunResponse> {
     let input = required_input(&req)?;
-    let resolved = stage_input(&input, "cso.verify").await?;
+    let resolved = stage_input(&input, "cso.verify", &cancel).await?;
     let source = staged_path(&resolved, &input);
     crate::cso::verify_cso(
         progress,
@@ -1515,20 +1991,30 @@ pub(crate) async fn chd_compress(
 ) -> Result<RunResponse> {
     let req = &req;
     let input = required_input(req)?;
+    let basis = key_basis(req, &input).to_path_buf();
     convert_op(
         progress,
         req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| basis.with_extension("chd"),
             operation: "chd.compress",
             verify: OutputVerify::Chd,
         },
         cancel,
-        |input, output, cancel| async move {
-            let opts = chd_options(req)?;
+        |source, output, cancel| async move {
+            let mut opts = chd_options(req)?;
+            // Without --decrypt the key still checks a 3k3y image whose
+            // watermark would be zeroed.
+            opts.ps3_key = Some(crate::sony::ps3::Ps3KeySource::new(
+                &basis,
+                &source,
+                req.options.key.clone(),
+            ));
+            opts.decrypt = req.options.decrypt.unwrap_or(false);
             let mode = disc_mode(req.options.mode.as_deref())?;
-            crate::disc::chd::convert_disc_to_chd(progress, input, output, mode, opts, cancel)
+            crate::disc::chd::convert_disc_to_chd(progress, source, output, mode, opts, cancel)
                 .await
                 .map_err(anyhow::Error::from)
         },
@@ -1587,6 +2073,7 @@ pub(crate) async fn chd_migrate(
         progress,
         req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| crate::disc::chd::migrated_chd_path(basis),
             operation: "chd.migrate",
@@ -1616,6 +2103,7 @@ pub(crate) async fn chd_extract(
         progress,
         req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, source| basis.with_extension(chd_extract_ext(source)),
             operation: "chd.extract",
@@ -1712,7 +2200,7 @@ pub(crate) async fn chd_verify(
     }
     // A dry run verifies read-only: it never rewrites the header.
     let fix = fix && !req.dry_run;
-    let resolved = stage_input(&input, "chd.verify").await?;
+    let resolved = stage_input(&input, "chd.verify", &cancel).await?;
     let source = staged_path(&resolved, &input);
     crate::disc::chd::verify_chd(
         progress,
@@ -1736,6 +2224,7 @@ pub(crate) async fn cso_to_chd(
         progress,
         req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| basis.with_extension("chd"),
             operation: "cso.to_chd",
@@ -1769,6 +2258,7 @@ pub(crate) async fn chd_to_cso(
         progress,
         &req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| basis.with_extension(format.extension()),
             operation: "chd.to_cso",
@@ -1798,6 +2288,7 @@ pub(crate) async fn rvz_compress(
         progress,
         req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| crate::nintendo::disc::rvz::derive_rvz_path(basis),
             operation: &req.operation,
@@ -1819,34 +2310,201 @@ pub(crate) async fn rvz_compress(
     .await
 }
 
+pub(crate) fn resolve_convert_target(req: &RunRequest) -> Result<DiscFormat> {
+    let formats = if req.operation == "dol.convert" {
+        "iso, gcz, rvz"
+    } else {
+        "iso, wbfs, gcz, wia, rvz"
+    };
+    let specified = req
+        .options
+        .format
+        .as_deref()
+        .map(|format| {
+            format.parse::<DiscFormat>().map_err(|_| {
+                invalid_arg(format!(
+                    "invalid format {format:?}; expected one of {formats}"
+                ))
+            })
+        })
+        .transpose()?;
+    let extension = req.output.as_deref().and_then(DiscFormat::from_extension);
+    if let (Some(format), Some(extension)) = (specified, extension)
+        && format != extension
+    {
+        return Err(invalid_arg(format!(
+            "--format {} disagrees with output extension .{}",
+            format.extension(),
+            extension.extension()
+        )));
+    }
+    let format = specified.or(extension).unwrap_or(DiscFormat::Iso);
+    if req.operation == "dol.convert" && matches!(format, DiscFormat::Wbfs | DiscFormat::Wia) {
+        return Err(invalid_arg(
+            "use rvl convert for Wii disc images (WBFS and WIA output)",
+        ));
+    }
+    Ok(format)
+}
+
+fn can_skip_disc_convert(req: &RunRequest, input: &Path) -> bool {
+    req.output.is_none()
+        && input.is_file()
+        && !crate::util::is_archive_path(input)
+        && !req
+            .input
+            .as_deref()
+            .is_some_and(crate::util::is_archive_path)
+        && req.options.level.is_none()
+        && req.options.chunk_size.is_none()
+        && req.options.block_size.is_none()
+        && req.options.compression.is_none()
+}
+
+fn convert_required_bytes(req: &RunRequest, source: &Path) -> u64 {
+    let format = resolve_convert_target(req).unwrap_or(DiscFormat::Iso);
+    if can_skip_disc_convert(req, source)
+        && detect_disc_format(source).ok().flatten() == Some(format)
+    {
+        return 0;
+    }
+    if format == DiscFormat::Rvz {
+        file_len(source)
+    } else {
+        crate::nintendo::disc::input::disc_size_of(source).unwrap_or_else(|_| file_len(source))
+    }
+}
+
+async fn disc_convert(
+    req: RunRequest,
+    progress: &dyn ProgressReporter,
+    cancel: CancelToken,
+    allowed: &'static [crate::nintendo::disc::legacy::LegacyFormat],
+) -> Result<RunResponse> {
+    let input = required_input(&req)?;
+    let format = resolve_convert_target(&req)?;
+    if let Some(block_size) = req.options.block_size {
+        crate::nintendo::disc::gcz::validate_block_size(block_size)
+            .map_err(|err| invalid_arg(err.to_string()))?;
+    }
+    if let Some(chunk_size) = req.options.chunk_size {
+        crate::nintendo::disc::rvz::compress::validate_chunk_size(chunk_size)
+            .map_err(|err| invalid_arg(err.to_string()))?;
+    }
+    let mut options = DiscConvertOptions {
+        format,
+        rvz: rvz_options(&req),
+        gcz_block_size: req
+            .options
+            .block_size
+            .unwrap_or(crate::nintendo::disc::gcz::DEFAULT_BLOCK_SIZE),
+        skip_verify: req.options.skip_verify.unwrap_or(false),
+        allowed_legacy: allowed,
+        next_command: if req.operation == "dol.convert" {
+            "dol convert"
+        } else {
+            "rvl convert"
+        },
+        ..DiscConvertOptions::default()
+    };
+    if format == DiscFormat::Rvz
+        && let Some(level) = req.options.level
+        && !(-22..=22).contains(&level)
+    {
+        return Err(invalid_arg(format!(
+            "invalid RVZ level {level}: expected -22..=22"
+        )));
+    }
+    if format == DiscFormat::Wia {
+        let compression = req
+            .options
+            .compression
+            .as_deref()
+            .map(str::parse::<WiaCompression>)
+            .transpose()
+            .map_err(|err| invalid_arg(err.to_string()))?
+            .unwrap_or_default();
+        let level = req
+            .options
+            .level
+            .unwrap_or(crate::nintendo::disc::wia::DEFAULT_WIA_LEVEL as i32);
+        if let Some(range) = compression.level_range()
+            && !u32::try_from(level).is_ok_and(|level| range.contains(&level))
+        {
+            return Err(invalid_arg(format!(
+                "invalid WIA {} level {level}: expected {}..={}",
+                compression.as_str(),
+                range.start(),
+                range.end()
+            )));
+        }
+        options.wia = WiaCompressOptions {
+            compression,
+            level: u32::try_from(level).unwrap_or(crate::nintendo::disc::wia::DEFAULT_WIA_LEVEL),
+        };
+    }
+    convert_op(
+        progress,
+        &req,
+        ConvertTarget {
+            skip_if_already: can_skip_disc_convert(&req, &input).then_some(format),
+            input: &input,
+            derive: &|basis, _| derive_convert_path(basis, format),
+            operation: &req.operation,
+            verify: if format == DiscFormat::Rvz {
+                OutputVerify::Rvz
+            } else {
+                OutputVerify::None
+            },
+        },
+        cancel,
+        |input, output, cancel| async move {
+            convert_disc(&input, &output, options, progress, cancel)
+                .await
+                .map_err(anyhow::Error::from)
+        },
+    )
+    .await
+}
+
 pub(crate) async fn rvz_decompress(
     req: RunRequest,
     progress: &dyn ProgressReporter,
     cancel: CancelToken,
 ) -> Result<RunResponse> {
     let input = required_input(&req)?;
+    let skip_verify = req.options.skip_verify.unwrap_or(false);
+    let allowed_legacy = if req.operation == "dol.decompress" {
+        DOL_MIGRATE_FORMATS
+    } else {
+        ALL_MIGRATE_FORMATS
+    };
     convert_op(
         progress,
         &req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
-            derive: &|basis, _| crate::nintendo::disc::rvz::derive_disc_path(basis),
+            derive: &|basis, _| derive_convert_path(basis, DiscFormat::Iso),
             operation: &req.operation,
             verify: OutputVerify::None,
         },
         cancel,
         |input, output, cancel| async move {
-            if has_ext(&output, "wbfs") {
-                crate::nintendo::disc::rvz::decompress_disc_to_wbfs(
-                    &input, &output, progress, cancel,
-                )
+            let options = DiscConvertOptions {
+                format: if has_ext(&output, "wbfs") {
+                    DiscFormat::Wbfs
+                } else {
+                    DiscFormat::Iso
+                },
+                skip_verify,
+                allowed_legacy,
+                next_command: "rvl decompress",
+                ..DiscConvertOptions::default()
+            };
+            convert_disc(&input, &output, options, progress, cancel)
                 .await
                 .map_err(anyhow::Error::from)
-            } else {
-                crate::nintendo::disc::rvz::decompress_disc(&input, &output, progress, cancel)
-                    .await
-                    .map_err(anyhow::Error::from)
-            }
         },
     )
     .await
@@ -1903,6 +2561,7 @@ pub(crate) async fn migrate_disc(
         progress,
         req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| crate::nintendo::disc::rvz::derive_rvz_path(basis),
             operation: &req.operation,
@@ -1948,7 +2607,8 @@ pub(crate) async fn hash(
     let cache = req.ctx.hash_cache.as_deref();
     let resolved = tokio::task::spawn_blocking({
         let input = input.clone();
-        move || crate::util::resolve_for_hash(&input, &crate::util::HASH_MEMBER_EXTS)
+        let cancel = cancel.clone();
+        move || crate::util::resolve_for_hash(&input, &crate::util::HASH_MEMBER_EXTS, &cancel)
     })
     .await??;
     let source = resolved
@@ -1984,10 +2644,15 @@ pub(crate) async fn ctr_decrypt(
     cancel: CancelToken,
 ) -> Result<RunResponse> {
     let input = required_input(&req)?;
+    let seeds = &crate::nintendo::ctr::seed::SeedSource::new(
+        key_basis(&req, &input),
+        req.options.seeddb.clone(),
+    )?;
     convert_op(
         progress,
         &req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| crate::nintendo::ctr::derive_decrypted_path(basis),
             operation: "ctr.decrypt",
@@ -1995,7 +2660,7 @@ pub(crate) async fn ctr_decrypt(
         },
         cancel,
         |input, output, cancel| async move {
-            crate::nintendo::ctr::decrypt_rom(&input, &output, progress, cancel).await
+            crate::nintendo::ctr::decrypt_rom(&input, &output, seeds, progress, cancel).await
         },
     )
     .await
@@ -2007,10 +2672,15 @@ pub(crate) async fn ctr_encrypt(
     cancel: CancelToken,
 ) -> Result<RunResponse> {
     let input = required_input(&req)?;
+    let seeds = &crate::nintendo::ctr::seed::SeedSource::new(
+        key_basis(&req, &input),
+        req.options.seeddb.clone(),
+    )?;
     convert_op(
         progress,
         &req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| crate::nintendo::ctr::derive_encrypted_path(basis),
             operation: "ctr.encrypt",
@@ -2018,7 +2688,7 @@ pub(crate) async fn ctr_encrypt(
         },
         cancel,
         |input, output, cancel| async move {
-            crate::nintendo::ctr::encrypt_rom(&input, &output, progress, cancel).await
+            crate::nintendo::ctr::encrypt_rom(&input, &output, seeds, progress, cancel).await
         },
     )
     .await
@@ -2030,10 +2700,21 @@ pub(crate) async fn ctr_compress(
     cancel: CancelToken,
 ) -> Result<RunResponse> {
     let input = required_input(&req)?;
+    // Built only for a decrypt: a bad --seeddb path must not fail a plain compress.
+    let seeds = (req.options.decrypt == Some(true))
+        .then(|| {
+            crate::nintendo::ctr::seed::SeedSource::new(
+                key_basis(&req, &input),
+                req.options.seeddb.clone(),
+            )
+        })
+        .transpose()?;
+    let seeds = seeds.as_ref();
     convert_op(
         progress,
         &req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| crate::nintendo::ctr::z3ds::derive_compressed_path(basis),
             operation: "ctr.compress",
@@ -2041,16 +2722,32 @@ pub(crate) async fn ctr_compress(
         },
         cancel,
         |input, output, cancel| async move {
-            crate::nintendo::ctr::z3ds::compress_rom(
-                &input,
-                &output,
-                req.options.level,
-                req.options.allow_encrypted.unwrap_or(false),
-                progress,
-                cancel,
-            )
-            .await
-            .map_err(anyhow::Error::from)
+            let level = req.options.level;
+            let allow_encrypted = req.options.allow_encrypted.unwrap_or(false);
+            match seeds {
+                Some(seeds) => {
+                    crate::nintendo::ctr::decrypt_and_compress_rom(
+                        &input,
+                        &output,
+                        level,
+                        allow_encrypted,
+                        seeds,
+                        progress,
+                        cancel,
+                    )
+                    .await
+                }
+                None => crate::nintendo::ctr::z3ds::compress_rom(
+                    &input,
+                    &output,
+                    level,
+                    allow_encrypted,
+                    progress,
+                    cancel,
+                )
+                .await
+                .map_err(anyhow::Error::from),
+            }
         },
     )
     .await
@@ -2066,6 +2763,7 @@ pub(crate) async fn ctr_decompress(
         progress,
         &req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| crate::nintendo::ctr::z3ds::derive_decompressed_path(basis),
             operation: "ctr.decompress",
@@ -2091,6 +2789,7 @@ pub(crate) async fn ctr_convert(
         progress,
         &req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| crate::nintendo::ctr::convert::derive_converted_path(basis),
             operation: "ctr.convert",
@@ -2117,7 +2816,7 @@ pub(crate) async fn ctr_verify(
     cancel: CancelToken,
 ) -> Result<RunResponse> {
     let input = required_input(&req)?;
-    let resolved = stage_input(&input, "ctr.verify").await?;
+    let resolved = stage_input(&input, "ctr.verify", &cancel).await?;
     let source = staged_path(&resolved, &input);
     let result = crate::nintendo::ctr::verify::verify_ctr(
         source,
@@ -2143,57 +2842,425 @@ pub(crate) async fn ctr_cdn_to_cia(
         req.options.output_dir = req.options.output_dir_cia.clone();
     }
     let input = required_input(&req)?;
-    let cia_output = output_or(&req, &input, || {
-        let name = input
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("title");
-        input.with_file_name(format!("{name}.cia"))
-    })?;
+    let input = input.as_path();
     let compress = req.options.compress.unwrap_or(false);
-    let output = if compress {
-        crate::nintendo::ctr::z3ds::derive_compressed_path(&cia_output)
-    } else {
-        cia_output.clone()
+    // Built before the dry-run return, so a bad `seeddb` fails the plan too.
+    let seeds = crate::nintendo::ctr::seed::SeedSource::new(
+        key_basis(&req, input),
+        req.options.seeddb.clone(),
+    )?;
+    let req = &req;
+    let written = |cia: &Path| {
+        if compress {
+            crate::nintendo::ctr::z3ds::derive_compressed_path(cia)
+        } else {
+            cia.to_path_buf()
+        }
     };
-    let operation = "ctr.cdn_to_cia";
+    cdn_to_file(
+        req,
+        input,
+        Platform::Ctr,
+        "cia",
+        written,
+        progress,
+        &cancel,
+        |job| async move {
+            // An extracted title is one title folder too, read the way
+            // organize reads one.
+            let title_folder = req.ctx.cdn_title_folder || job.archive;
+            let title = if title_folder {
+                let dir = job.dir.clone();
+                let title = tokio::task::spawn_blocking(move || {
+                    crate::nintendo::ctr::probe_cdn_title(&dir)
+                })
+                .await??
+                .ok_or_else(|| Platform::Ctr.no_title(input))?;
+                if !req.options.skip_space_check.unwrap_or(false) {
+                    // The encrypted CIA, the decrypted CIA, and the `.zcia`
+                    // all land beside the output before the intermediates go.
+                    let content_bytes: u64 =
+                        title.content_paths.iter().map(|path| file_len(path)).sum();
+                    preflight_space(
+                        job.output.parent().unwrap_or(&job.output),
+                        content_bytes.saturating_mul(3),
+                    )?;
+                }
+                Some(title)
+            } else {
+                None
+            };
+            let opts = crate::nintendo::ctr::CdnToCiaOptions {
+                cdn_dir: job.dir,
+                output: Some(job.named),
+                // The extraction is a temp folder; the archive goes after.
+                cleanup: req.options.cleanup.unwrap_or(false) && !job.archive,
+                recursive: false,
+                ensure_ticket_exists: req.options.ensure_ticket_exists.unwrap_or(false),
+                decrypt: req.options.decrypt.unwrap_or(false),
+                compress,
+                output_dir: req.options.output_dir.clone(),
+                seeds,
+                // The runner settled the conflict already; `overwrite-invalid`
+                // would make the conversion skip the rewrite the plan just
+                // approved, and a `skip` there would succeed without writing
+                // and let cleanup go on.
+                on_conflict: match job.policy {
+                    ConflictPolicy::OverwriteInvalid => ConflictPolicy::Overwrite,
+                    ConflictPolicy::Skip => ConflictPolicy::Error,
+                    other => other,
+                },
+                tmd_path: title.as_ref().map(|title| title.tmd_path.clone()),
+                ticket_path: title.and_then(|title| title.ticket_path),
+                forge_ticket_in_scratch: title_folder,
+            };
+            crate::nintendo::ctr::convert_cdn_to_cia(opts, progress, progress, job.cancel).await
+        },
+    )
+    .await
+}
+
+pub(crate) async fn wup_cdn_to_wua(
+    req: RunRequest,
+    progress: &dyn ProgressReporter,
+    cancel: CancelToken,
+) -> Result<RunResponse> {
+    let input = required_input(&req)?;
+    let input = input.as_path();
+    let req = &req;
+    cdn_to_file(
+        req,
+        input,
+        Platform::Wup,
+        "wua",
+        Path::to_path_buf,
+        progress,
+        &cancel,
+        |job| async move {
+            // cdn_to_file names an archive itself.
+            let archive = job.archive;
+            let named = |err: anyhow::Error| {
+                if archive {
+                    err
+                } else {
+                    let context = format!("{}: {err:#}", input.display());
+                    err.context(context)
+                }
+            };
+            let dir = job.dir.clone();
+            let title_bytes = tokio::task::spawn_blocking(move || wup_title_bytes(&dir))
+                .await?
+                .map_err(named)?
+                .ok_or_else(|| Platform::Wup.no_title(input))?;
+            if !req.options.skip_space_check.unwrap_or(false) {
+                preflight_space(job.output.parent().unwrap_or(&job.output), title_bytes)?;
+            }
+            // Always run, cleanup or not: a corrupt dump would convert into a
+            // broken .wua, and -C and organize --move would then delete the
+            // only good copy of what is left.
+            let (dir, cancel) = (job.dir.clone(), job.cancel.clone());
+            crate::util::spawn_blocking_with_progress(progress, move |progress| {
+                crate::nintendo::wup::verify::verify_nus_contents(&dir, progress, &cancel)
+            })
+            .await
+            .map_err(named)?;
+            let mut opts = crate::nintendo::wup::WupCompressOptions::default();
+            if let Some(level) = req.options.level {
+                opts.zstd_level = level;
+            }
+            let title = crate::nintendo::wup::TitleInput {
+                format: Some(crate::nintendo::wup::TitleInputFormat::Nus),
+                ..crate::nintendo::wup::TitleInput::auto(job.dir)
+            };
+            crate::nintendo::wup::compress_titles_async(
+                vec![title],
+                job.output,
+                opts,
+                progress,
+                job.cancel,
+            )
+            .await
+            .map_err(anyhow::Error::from)
+        },
+    )
+    .await
+}
+
+pub(crate) async fn rvl_cdn_to_wad(
+    req: RunRequest,
+    progress: &dyn ProgressReporter,
+    cancel: CancelToken,
+) -> Result<RunResponse> {
+    let input = required_input(&req)?;
+    let input = input.as_path();
+    let req = &req;
+    cdn_to_file(
+        req,
+        input,
+        Platform::Rvl,
+        "wad",
+        Path::to_path_buf,
+        progress,
+        &cancel,
+        |job| async move {
+            // cdn_to_file names an archive itself.
+            let archive = job.archive;
+            let named = |err: anyhow::Error| {
+                if archive {
+                    err
+                } else {
+                    let context = format!("{}: {err:#}", input.display());
+                    err.context(context)
+                }
+            };
+            let dir = job.dir.clone();
+            let wii = tokio::task::spawn_blocking(move || -> Result<bool> {
+                use crate::nintendo::wup::nus::layout::{file_names, pick_nus_names};
+                let names = file_names(&dir)?;
+                let Some(picked) = pick_nus_names(&names) else {
+                    return Ok(false);
+                };
+                let tmd = super::organize::cdn::tmd_platform(&dir.join(picked.tmd))?;
+                Ok(matches!(tmd, Some((Platform::Rvl, ..))))
+            })
+            .await?
+            .map_err(named)?;
+            if !wii {
+                return Err(Platform::Rvl.no_title(input));
+            }
+            if !req.options.skip_space_check.unwrap_or(false) {
+                let dir = job.dir.clone();
+                let wad_bytes =
+                    tokio::task::spawn_blocking(move || crate::nintendo::rvl::wad::wad_size(&dir))
+                        .await?
+                        .map_err(named)?;
+                preflight_space(job.output.parent().unwrap_or(&job.output), wad_bytes)?;
+            }
+            // The plan settled the conflict already: an `overwrite-invalid`
+            // that reached here approved rewriting the output.
+            let overwrite = matches!(
+                job.policy,
+                ConflictPolicy::Overwrite | ConflictPolicy::OverwriteInvalid
+            );
+            let CdnJob {
+                dir,
+                output,
+                cancel,
+                ..
+            } = job;
+            crate::util::spawn_blocking_with_progress(progress, move |progress| {
+                crate::nintendo::rvl::wad::cdn_to_wad(&dir, &output, overwrite, progress, &cancel)
+            })
+            .await
+            .map_err(named)
+        },
+    )
+    .await
+}
+
+/// The content bytes the TMD in `dir` lists, or `None` when `dir` holds no
+/// Wii U NUS title. The NUS loader skips a file that runs past a short
+/// content, so a content missing or shorter than its TMD size fails here
+/// instead of converting into an incomplete WUA.
+fn wup_title_bytes(dir: &Path) -> Result<Option<u64>> {
+    use crate::nintendo::wup::error::WupError;
+    use crate::nintendo::wup::nus::layout::NusLayout;
+    let layout = match NusLayout::discover(dir) {
+        Ok(layout) => layout,
+        Err(WupError::UnrecognizedTitleDirectory(_)) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if !matches!(
+        super::organize::cdn::tmd_platform(&layout.tmd_path)?,
+        Some((Platform::Wup, ..))
+    ) {
+        return Ok(None);
+    }
+    let tmd = crate::nintendo::wup::nus::read_tmd_file(&layout.tmd_path)?;
+    let mut total = 0u64;
+    let mut seen = std::collections::HashSet::new();
+    for content in tmd
+        .contents
+        .iter()
+        .filter(|content| seen.insert(content.content_id))
+    {
+        let id = content.content_id;
+        let Some(path) = layout.content.resolve(id) else {
+            anyhow::bail!("content {id:08x} is missing: the dump is incomplete");
+        };
+        let len = std::fs::metadata(&path)?.len();
+        if len < content.size {
+            anyhow::bail!(
+                "content {id:08x} is {len} bytes but the TMD lists {}: the dump is incomplete",
+                content.size
+            );
+        }
+        total = total.saturating_add(content.size);
+    }
+    Ok(Some(total))
+}
+
+/// What a CDN conversion reads and writes, settled by [`cdn_to_file`].
+struct CdnJob {
+    /// The title folder: the input, or the archive's temp extraction.
+    dir: PathBuf,
+    /// The output named after the input, before the conflict policy.
+    named: PathBuf,
+    /// The path the plan resolved for the output.
+    output: PathBuf,
+    archive: bool,
+    policy: ConflictPolicy,
+    cancel: CancelToken,
+}
+
+/// Converts `input`, a CDN title folder or an archive holding one
+/// `platform` title, into one file: `{name}.{ext}` beside it (the folder's
+/// name, or the archive's without its extension), mapped by `written` to
+/// the path `convert` writes. An archive is checked and staged only once
+/// the plan writes. With `cleanup`, an archive goes when it holds nothing
+/// but the title and is no split rar volume, and a Wii U or Wii folder goes
+/// the way `delete_source` deletes one; either removal commits the output
+/// claim, and a failed one fails the record.
+#[allow(clippy::too_many_arguments)]
+async fn cdn_to_file<F, Fut>(
+    req: &RunRequest,
+    input: &Path,
+    platform: Platform,
+    ext: &str,
+    written: impl FnOnce(&Path) -> PathBuf,
+    progress: &dyn ProgressReporter,
+    cancel: &CancelToken,
+    convert: F,
+) -> Result<RunResponse>
+where
+    F: FnOnce(CdnJob) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let operation = platform.target().op;
+    let archive = input.is_file() && crate::util::is_archive_path(input);
+    let named = output_or(req, input, || {
+        let name = match input.file_name() {
+            Some(name) if archive => crate::util::archive::strip_archive_ext(name),
+            name => name
+                .and_then(|name| name.to_str())
+                .unwrap_or("title")
+                .to_string(),
+        };
+        input.with_file_name(format!("{name}.{ext}"))
+    })?;
+    let output = written(&named);
+    let policy = conflict_policy(req)?;
+    refuse_overwriting_input(policy, input, &output)?;
     let plan = prepare_output(
         progress,
-        &req,
-        &input,
+        req,
+        input,
         &output,
         operation,
         OutputVerify::None,
-        &cancel,
+        cancel,
     )
     .await?;
     let Some(resolved) = plan.output else {
-        return Ok(skipped(&input, &output, operation, None));
+        return Ok(skipped(input, &output, operation, None));
     };
     if let Some(line) = plan.line {
         return Ok(planned(line));
     }
-    let policy = conflict_policy(&req)?;
-    let opts = crate::nintendo::ctr::CdnToCiaOptions {
-        cdn_dir: input.clone(),
-        output: Some(cia_output),
-        cleanup: req.options.cleanup.unwrap_or(false),
-        recursive: false,
-        ensure_ticket_exists: req.options.ensure_ticket_exists.unwrap_or(false),
-        decrypt: req.options.decrypt.unwrap_or(false),
-        compress,
-        output_dir: req.options.output_dir.clone(),
-        // The runner settled the conflict already; `overwrite-invalid` would
-        // make the conversion skip the rewrite the plan just approved.
-        on_conflict: match policy {
-            ConflictPolicy::OverwriteInvalid => ConflictPolicy::Overwrite,
-            other => other,
-        },
+    let cleanup = req.options.cleanup.unwrap_or(false);
+    let staged = if archive {
+        Some(super::organize::cdn::stage_archive(input, cleanup, platform, cancel).await?)
+    } else {
+        None
     };
-    run_file_op(&input, &resolved, operation, file_len, || async {
-        crate::nintendo::ctr::convert_cdn_to_cia(opts, progress, progress, cancel).await
+    let job = CdnJob {
+        dir: staged.as_ref().map_or_else(
+            || input.to_path_buf(),
+            |(staged, _)| staged.path().to_path_buf(),
+        ),
+        named,
+        output: resolved.clone(),
+        archive,
+        policy,
+        cancel: cancel.clone(),
+    };
+    let response = run_file_op(input, &resolved, operation, file_len, || async {
+        // The conversion names the temp extraction, so lead with the archive.
+        match convert(job).await {
+            Err(err) if archive => {
+                let context = format!("{}: {err:#}", input.display());
+                Err(err.context(context))
+            }
+            converted => converted,
+        }
     })
-    .await
+    .await?;
+    if !cleanup {
+        return Ok(response);
+    }
+    let (removed, failure) = match (staged, platform) {
+        (Some((_, claims_every_entry)), _) => {
+            let kept = split_rar_note(input).or_else(|| {
+                (claims_every_entry != Some(true)).then(|| {
+                    format!(
+                        "kept {}: it holds entries outside its CDN title",
+                        input.display()
+                    )
+                })
+            });
+            match kept {
+                Some(note) => {
+                    progress.warn(&note);
+                    (false, None)
+                }
+                None => {
+                    tokio::fs::remove_file(input).await?;
+                    (true, None)
+                }
+            }
+        }
+        // The 3DS conversion removes its folder itself.
+        (None, Platform::Ctr) => (false, None),
+        (None, Platform::Wup | Platform::Rvl) => {
+            let (_, failures, kept) =
+                super::release::release_folder(input, operation, &[resolved], false).await;
+            for note in &kept {
+                progress.warn(note);
+            }
+            let failure = (!failures.is_empty()).then(|| {
+                failures
+                    .iter()
+                    .map(|(path, err)| format!("could not delete source {}: {err}", path.display()))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            });
+            // A folder renamed aside is gone even when deleting it failed.
+            (std::fs::symlink_metadata(input).is_err(), failure)
+        }
+    };
+    // The output is the only copy of the title now, so no later job may
+    // write over it.
+    if removed && let Some(claim) = plan.claim {
+        claim.commit();
+    }
+    match failure {
+        Some(detail) => Err(anyhow::anyhow!(detail)),
+        None => Ok(response),
+    }
+}
+
+/// Why cleanup keeps the archive `input` whatever it holds: it is one
+/// volume of a split rar set, and only a single-file archive is deleted.
+fn split_rar_note(input: &Path) -> Option<String> {
+    use crate::util::archive::{has_old_rar_volumes, is_rar_continuation, rar_volumes};
+    let split =
+        is_rar_continuation(input) || has_old_rar_volumes(input) || rar_volumes(input).len() > 1;
+    split.then(|| {
+        format!(
+            "kept {}: it is part of a multi-volume rar set",
+            input.display()
+        )
+    })
 }
 
 pub(crate) async fn ctr_generate_cdn_ticket(
@@ -2249,7 +3316,7 @@ pub(crate) async fn dol_verify(
     cancel: CancelToken,
 ) -> Result<RunResponse> {
     let input = required_input(&req)?;
-    let resolved = stage_input(&input, "dol.verify").await?;
+    let resolved = stage_input(&input, "dol.verify", &cancel).await?;
     let source = staged_path(&resolved, &input);
     let result = crate::nintendo::dol::verify::verify_dol(
         source,
@@ -2271,7 +3338,7 @@ pub(crate) async fn rvl_verify(
     cancel: CancelToken,
 ) -> Result<RunResponse> {
     let input = required_input(&req)?;
-    let resolved = stage_input(&input, "rvl.verify").await?;
+    let resolved = stage_input(&input, "rvl.verify", &cancel).await?;
     let source = staged_path(&resolved, &input);
     let result = crate::nintendo::rvl::verify::verify_rvl(
         source,
@@ -2294,11 +3361,12 @@ pub(crate) async fn nx_compress(
 ) -> Result<RunResponse> {
     let req = &req;
     let input = required_input(req)?;
-    let (keys, missing_keys) = nx_keys_for_run(req)?;
+    let (keys, missing_keys) = nx_keys_for_run(req, &input)?;
     let mut response = convert_op(
         progress,
         req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| crate::nintendo::nx::derive_compressed_path(basis),
             operation: "nx.compress",
@@ -2336,11 +3404,15 @@ pub(crate) async fn nx_decompress(
     let input = required_input(&req)?;
     // Decompression never consumes the keys, but the documented contract is
     // that a prod.keys must be present, so keep validating it.
-    crate::nintendo::nx::load_keyset(req.options.keys.as_deref())?;
+    crate::nintendo::nx::load_keyset(
+        req.options.keys.as_deref(),
+        &crate::nintendo::nx::keys_dirs(Some(key_basis(&req, &input))),
+    )?;
     convert_op(
         progress,
         &req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| crate::nintendo::nx::derive_decompressed_path(basis),
             operation: "nx.decompress",
@@ -2362,11 +3434,12 @@ pub(crate) async fn nx_decrypt(
     cancel: CancelToken,
 ) -> Result<RunResponse> {
     let input = required_input(&req)?;
-    let (keys, missing_keys) = nx_keys_for_run(&req)?;
+    let (keys, missing_keys) = nx_keys_for_run(&req, &input)?;
     let mut response = convert_op(
         progress,
         &req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| crate::nintendo::nx::derive_decrypted_path(basis),
             operation: "nx.decrypt",
@@ -2386,15 +3459,29 @@ pub(crate) async fn nx_decrypt(
     Ok(response)
 }
 
+/// Verifies a Switch container, or a `.nup` or `.nx` archive; `nx2.verify`
+/// takes only the archives. The archives hold decrypted content, so they
+/// verify without keys.
 pub(crate) async fn nx_verify(
     req: RunRequest,
+    operation: &str,
     progress: &dyn ProgressReporter,
     cancel: CancelToken,
 ) -> Result<RunResponse> {
     let input = required_input(&req)?;
-    let keys = crate::nintendo::nx::load_keyset(req.options.keys.as_deref())?;
-    let resolved = stage_input(&input, "nx.verify").await?;
+    let resolved = stage_input(&input, operation, &cancel).await?;
     let source = staged_path(&resolved, &input).to_path_buf();
+    if operation == "nx2.verify" && !crate::nintendo::nx::verify::is_nx_archive(&source) {
+        return Err(invalid_arg(format!(
+            "{} is not a .nup or .nx archive",
+            input.display()
+        )));
+    }
+    let keys = crate::nintendo::nx::verify::verify_keys(
+        &source,
+        req.options.keys.as_deref(),
+        &crate::nintendo::nx::keys_dirs(Some(key_basis(&req, &input))),
+    )?;
     let result =
         crate::nintendo::nx::verify_container_async(source, keys, progress, cancel).await?;
     Ok(RunResponse::ok(
@@ -2414,10 +3501,12 @@ pub(crate) async fn wup_compress(
         .clone()
         .or_else(|| first_wup_input(req))
         .ok_or_else(|| invalid_arg("input path is required"))?;
+    let basis = key_basis(req, &input).to_path_buf();
     convert_op(
         progress,
         req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| crate::nintendo::wup::derive_wua_path(basis),
             operation: "wup.compress",
@@ -2429,7 +3518,38 @@ pub(crate) async fn wup_compress(
             if let Some(level) = req.options.level {
                 opts.zstd_level = level;
             }
-            let titles = wup_titles(req, &input)?;
+            let titles = wup_titles(req, &input, &basis)?;
+            // A deleted source leaves the output as the only copy, so its
+            // contents must match their TMD hashes first.
+            let verify = req.options.delete_source == Some(true);
+            let verify_cancel = cancel.clone();
+            let titles =
+                crate::util::spawn_blocking_with_progress(progress, move |progress| -> Result<_> {
+                    use crate::nintendo::wup::{TitleInputFormat, detect_title_format};
+                    for title in &titles {
+                        let format = title
+                            .format
+                            .or_else(|| detect_title_format(&title.dir).ok());
+                        if format != Some(TitleInputFormat::Nus) {
+                            continue;
+                        }
+                        let named = |err: anyhow::Error| {
+                            let context = format!("{}: {err:#}", title.dir.display());
+                            err.context(context)
+                        };
+                        wup_title_bytes(&title.dir).map_err(named)?;
+                        if verify {
+                            crate::nintendo::wup::verify::verify_nus_contents(
+                                &title.dir,
+                                progress,
+                                &verify_cancel,
+                            )
+                            .map_err(named)?;
+                        }
+                    }
+                    Ok(titles)
+                })
+                .await?;
             crate::nintendo::wup::compress_titles_async(titles, output, opts, progress, cancel)
                 .await
                 .map_err(anyhow::Error::from)
@@ -2475,11 +3595,14 @@ pub(crate) async fn wup_verify(
     cancel: CancelToken,
 ) -> Result<RunResponse> {
     let input = required_input(&req)?;
-    let resolved = stage_input(&input, "wup.verify").await?;
+    let resolved = stage_input(&input, "wup.verify", &cancel).await?;
     let source = staged_path(&resolved, &input).to_path_buf();
-    let result =
-        crate::nintendo::wup::verify_wup_async(source, req.options.key.clone(), progress, cancel)
-            .await?;
+    let key = crate::nintendo::wup::disc::DiscKeySource::new(
+        key_basis(&req, &input),
+        &source,
+        req.options.key.clone(),
+    );
+    let result = crate::nintendo::wup::verify_wup_async(source, key, progress, cancel).await?;
     Ok(RunResponse::ok(
         "WUP verification complete.",
         Some(RunData::WupVerify(result)),
@@ -2512,6 +3635,7 @@ pub(crate) async fn wup_to_wux(
         progress,
         &req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| basis.with_extension("wux"),
             operation: "wup.to_wux",
@@ -2546,6 +3670,7 @@ pub(crate) async fn wup_to_wud(
         progress,
         &req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|basis, _| basis.with_extension("wud"),
             operation: "wup.to_wud",
@@ -2574,6 +3699,7 @@ pub(crate) async fn cue_merge(
         progress,
         &req,
         ConvertTarget {
+            skip_if_already: None,
             input: &input,
             derive: &|_, _| unreachable!("cue.merge requires an explicit output"),
             operation: "cue.merge",
@@ -2732,20 +3858,18 @@ pub(crate) async fn playlist_write(
 pub(crate) async fn info(req: RunRequest, cancel: CancelToken) -> Result<RunResponse> {
     let input = required_input(&req)?;
     let keys_path = req.options.keys.clone();
+    let key = req.options.key.clone();
+    let seeddb = req.options.seeddb.clone();
     let info = tokio::task::spawn_blocking(move || {
-        // `resolved` owns the staging directory: it must outlive the read.
-        let resolved = crate::util::resolve_input(&input, crate::info::SUPPORTED_INFO_EXTENSIONS)?;
-        // Extracting an archive member can take long; do not read what the
-        // caller already cancelled.
-        if cancel.is_cancelled() {
-            return Err(Cancelled.into());
-        }
-        crate::info::read_info(
-            resolved.path(),
+        crate::info::read_input_info(
+            &input,
             &crate::info::InfoOptions {
                 keys_path,
-                parent_path: None,
+                key,
+                seeddb,
+                ..Default::default()
             },
+            &cancel,
         )
     })
     .await??;
@@ -2765,6 +3889,30 @@ pub(crate) struct ConvertTarget<'a> {
     pub derive: &'a dyn Fn(&Path, &Path) -> PathBuf,
     pub operation: &'a str,
     pub verify: OutputVerify,
+    pub skip_if_already: Option<DiscFormat>,
+}
+
+/// Refuses an overwrite whose `output` is the `input` file itself, which
+/// would destroy the source before it was read.
+///
+/// # Errors
+/// An invalid-argument error when `policy` overwrites and `output` is
+/// `input`.
+fn refuse_overwriting_input(policy: ConflictPolicy, input: &Path, output: &Path) -> Result<()> {
+    if matches!(
+        policy,
+        ConflictPolicy::Overwrite | ConflictPolicy::OverwriteInvalid
+    ) && output.is_file()
+        && FileIdentity::probe(input).is_ok_and(|input_identity| {
+            FileIdentity::probe(output).is_ok_and(|identity| identity == input_identity)
+        })
+    {
+        return Err(invalid_arg(format!(
+            "{} is the input file; writing the output there would replace it",
+            output.display()
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) async fn convert_op<F, Fut>(
@@ -2800,6 +3948,7 @@ where
         derive,
         operation,
         verify,
+        skip_if_already,
     } = target;
     let op = find_op(operation)
         .ok_or_else(|| invalid_arg(format!("unknown operation {operation:?}")))?;
@@ -2807,11 +3956,10 @@ where
     if selection.is_none() {
         selection = req.ctx.archive_selection.clone();
     }
-    // Output templates and `chd.extract` read the member's header, so an
-    // archive is staged up front for them. Otherwise the member listing alone
-    // names the output, and extraction waits until the plan says write.
+    // Templates need the staged member's metadata, and CHD extraction needs
+    // its media type to choose the output extension before planning.
     let mut resolved = if req.options.output_template.is_some() || operation == "chd.extract" {
-        stage_input_with_selection(input, operation, selection.take()).await?
+        stage_input_with_selection(input, operation, selection.take(), &cancel).await?
     } else {
         None
     };
@@ -2829,13 +3977,23 @@ where
         }
     };
     let source = staged_path(&resolved, input);
+    if let Some(format) = skip_if_already {
+        let probe_input = input.to_path_buf();
+        if tokio::task::spawn_blocking(move || detect_disc_format(&probe_input)).await??
+            == Some(format)
+        {
+            let reason = format!("already {}", format.extension().to_ascii_uppercase());
+            return Ok(skipped_already_done(input, operation, &reason, &reason));
+        }
+    }
     let desired = output_or(req, source, || derive(&basis, source))?;
     let desired = if operation == "chd.extract" {
         chd_extract_target(desired, source, input, req.output.is_some())?
     } else {
         desired
     };
-    let plan = prepare_output(
+    refuse_overwriting_input(conflict_policy(req)?, input, &desired)?;
+    let mut plan = prepare_output(
         progress,
         req,
         input,
@@ -2861,8 +4019,15 @@ where
         }
         return Ok(planned(line));
     }
+    // A `delete_source` run keeps its claim past the write: the release
+    // commits it once the source went.
+    if let Some(slot) = &req.ctx.output_claim {
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = plan.claim.take();
+    }
     if resolved.is_none() {
-        resolved = stage_input_with_selection(input, operation, selection.take()).await?;
+        resolved = stage_input_with_selection(input, operation, selection.take(), &cancel).await?;
     }
     let source = staged_path(&resolved, input).to_path_buf();
     if !req.options.skip_space_check.unwrap_or(false) {
@@ -2910,7 +4075,7 @@ pub(crate) fn planned(line: PlanLine) -> RunResponse {
 
 /// Report record for a dry-run plan line: a keep decision is a skip with
 /// its reason, everything else is ok with nothing written yet.
-fn plan_record(line: &PlanLine) -> ReportRecord {
+pub(crate) fn plan_record(line: &PlanLine) -> ReportRecord {
     let (status, error) = match line.decision {
         PlanDecision::Skip => (FileStatus::Skipped, Some("output exists")),
         PlanDecision::KeepValid => (FileStatus::Skipped, Some(VERIFIED_VALID)),
@@ -2940,22 +4105,28 @@ fn nx_media_label(input: &Path) -> Option<String> {
 }
 
 /// Stages an archive input for `operation`.
-pub(crate) async fn stage_input(input: &Path, operation: &str) -> Result<Option<ResolvedInput>> {
-    stage_input_with_selection(input, operation, None).await
+pub(crate) async fn stage_input(
+    input: &Path,
+    operation: &str,
+    cancel: &CancelToken,
+) -> Result<Option<ResolvedInput>> {
+    stage_input_with_selection(input, operation, None, cancel).await
 }
 
 async fn stage_input_with_selection(
     input: &Path,
     operation: &str,
     selection: Option<crate::util::ArchiveSelection>,
+    cancel: &CancelToken,
 ) -> Result<Option<ResolvedInput>> {
     let exts = find_op(operation).map_or(&[][..], OpSpec::input_exts);
     if exts.is_empty() {
         return Ok(None);
     }
     let input = input.to_path_buf();
+    let cancel = cancel.clone();
     tokio::task::spawn_blocking(move || {
-        crate::util::resolve_input_with_selection(&input, exts, selection)
+        crate::util::resolve_input_with_selection(&input, exts, selection, &cancel)
     })
     .await?
     .map(Some)
@@ -2985,7 +4156,11 @@ pub(crate) fn staged_path<'a>(resolved: &'a Option<ResolvedInput>, input: &'a Pa
 /// else the file.
 async fn required_bytes(op: &OpSpec, req: &RunRequest, source: &Path) -> u64 {
     if let Some(estimate) = op.required_bytes {
-        return estimate(req, source);
+        let req = req.clone();
+        let path = source.to_path_buf();
+        return tokio::task::spawn_blocking(move || estimate(&req, &path))
+            .await
+            .unwrap_or_else(|_| file_len(source));
     }
     if has_ext(source, "cue") {
         return crate::disc::cue::referenced_files_size(source)
@@ -3087,7 +4262,7 @@ async fn run_comparison_verify(
         verdict: VerifyVerdict::Unverified,
         message: format!("{COULD_NOT_VERIFY}{err}"),
     };
-    // Zip and Raw reuse the overwrite-invalid check wholesale and only map
+    // Zip, Archive and Raw reuse the overwrite-invalid check wholesale and only map
     // its verdict onto a report; only cancellation escapes it as an error.
     Some(match target {
         OutputVerify::None => return None,
@@ -3130,7 +4305,10 @@ async fn run_comparison_verify(
                 Err(e) => could_not(e.to_string()),
             }
         }
-        OutputVerify::Zip { .. } | OutputVerify::Raw { .. } => {
+        OutputVerify::Zip { .. }
+        | OutputVerify::Archive { .. }
+        | OutputVerify::Raw { .. }
+        | OutputVerify::Files(_) => {
             match verify_existing_output(progress, output, target, cancel.clone()).await {
                 Ok(VerifyOutcome::Valid) => report(true, false),
                 Ok(VerifyOutcome::Invalid) => report(false, false),
@@ -3164,6 +4342,8 @@ pub(crate) fn chd_options(req: &RunRequest) -> Result<ChdOptions> {
         codecs: opt_chd_codecs(req)?,
         level: req.options.level,
         force: true,
+        ps3_key: None,
+        decrypt: false,
     })
 }
 
@@ -3192,16 +4372,55 @@ pub(crate) struct PreparedOutput {
     /// only for that verdict: a brand-new output never sets it, so callers
     /// announce a rewrite exactly when one replaces an invalid file.
     pub(crate) rewrite_invalid: bool,
+    /// The real run's claim on `output`: the caller holds it until its
+    /// write landed or failed, so no other run writes the path meanwhile.
+    pub(crate) claim: Option<super::release::OutputClaim>,
 }
 
 /// An existing-output refusal carrying the [`OutputExists`] marker, so a
 /// batched run skips the file the way [`prepare_output`]'s refusal does.
-fn output_exists(desired: &Path, message: String) -> anyhow::Error {
+pub(crate) fn output_exists(desired: &Path, message: String) -> anyhow::Error {
     anyhow::Error::new(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
         OutputExists(desired.to_path_buf()),
     ))
     .context(message)
+}
+
+/// Whether `policy` lets a write replace an occupied directory output:
+/// `overwrite` does, `skip` and `overwrite-invalid` keep it, `rename` and
+/// `error` refuse. The caller decides what counts as occupied; nothing is
+/// touched here.
+pub(crate) fn dir_conflict_write(desired: &Path, policy: ConflictPolicy) -> Result<bool> {
+    if desired.is_file() {
+        match policy {
+            ConflictPolicy::Overwrite => Ok(true),
+            ConflictPolicy::Skip | ConflictPolicy::OverwriteInvalid => Ok(false),
+            _ => Err(output_exists(
+                desired,
+                format!(
+                    "output path exists and is a file, use --on-conflict overwrite to replace it: {}",
+                    desired.display()
+                ),
+            )),
+        }
+    } else {
+        match policy {
+            ConflictPolicy::Overwrite => Ok(true),
+            ConflictPolicy::Skip | ConflictPolicy::OverwriteInvalid => Ok(false),
+            ConflictPolicy::Rename => anyhow::bail!(
+                "rename is not supported for directory outputs, use overwrite/skip/error: {}",
+                desired.display()
+            ),
+            ConflictPolicy::Error => Err(output_exists(
+                desired,
+                format!(
+                    "output directory is not empty, use overwrite to replace it: {}",
+                    desired.display()
+                ),
+            )),
+        }
+    }
 }
 
 /// Directory-output twin of [`prepare_output`]. Directories cannot
@@ -3219,41 +4438,10 @@ pub(crate) fn prepare_output_dir(
     let policy = conflict_policy(req)?;
     let occupied =
         desired.is_file() || (desired.is_dir() && std::fs::read_dir(desired)?.next().is_some());
-    let write = if !occupied {
-        true
-    } else if desired.is_file() {
-        match policy {
-            ConflictPolicy::Overwrite => true,
-            ConflictPolicy::Skip | ConflictPolicy::OverwriteInvalid => false,
-            _ => {
-                return Err(output_exists(
-                    desired,
-                    format!(
-                        "output path exists and is a file, use --on-conflict overwrite to replace it: {}",
-                        desired.display()
-                    ),
-                ));
-            }
-        }
-    } else {
-        match policy {
-            ConflictPolicy::Overwrite => true,
-            ConflictPolicy::Skip | ConflictPolicy::OverwriteInvalid => false,
-            ConflictPolicy::Rename => anyhow::bail!(
-                "rename is not supported for directory outputs, use overwrite/skip/error: {}",
-                desired.display()
-            ),
-            ConflictPolicy::Error => {
-                return Err(output_exists(
-                    desired,
-                    format!(
-                        "output directory is not empty, use overwrite to replace it: {}",
-                        desired.display()
-                    ),
-                ));
-            }
-        }
-    };
+    let write = !occupied || dir_conflict_write(desired, policy)?;
+    if write {
+        super::release::check_output_dir(desired)?;
+    }
     if write && desired.is_file() {
         // `overwrite` removes the file at the output path, which would delete
         // the input before it is read when the two are the same file.
@@ -3306,6 +4494,7 @@ pub(crate) fn prepare_output_dir(
         line,
         kept_valid: false,
         rewrite_invalid: false,
+        claim: None,
     })
 }
 
@@ -3319,7 +4508,16 @@ pub(crate) async fn prepare_output(
     cancel: &CancelToken,
 ) -> Result<PreparedOutput> {
     prepare_output_inner(
-        progress, req, input, desired, operation, verify, cancel, false, false,
+        progress,
+        req,
+        input,
+        desired,
+        operation,
+        verify,
+        cancel,
+        false,
+        false,
+        &|_| Vec::new(),
     )
     .await
 }
@@ -3328,6 +4526,8 @@ pub(crate) async fn prepare_output(
 /// logs it only after its write guards pass. `released` is a dry run's
 /// mirror of a source this run frees: the desired path still exists on
 /// disk, but a real run finds it gone, so the dry run plans it as new.
+/// `sidecars` names the files written beside an output path (a copied
+/// set's tracks), which conflict and rename together with it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_output_quiet(
     progress: &dyn ProgressReporter,
@@ -3338,9 +4538,10 @@ pub(crate) async fn prepare_output_quiet(
     verify: OutputVerify,
     cancel: &CancelToken,
     released: bool,
+    sidecars: &dyn Fn(&Path) -> Vec<PathBuf>,
 ) -> Result<PreparedOutput> {
     prepare_output_inner(
-        progress, req, input, desired, operation, verify, cancel, true, released,
+        progress, req, input, desired, operation, verify, cancel, true, released, sidecars,
     )
     .await
 }
@@ -3372,13 +4573,22 @@ async fn prepare_output_inner(
     cancel: &CancelToken,
     quiet_rewrite: bool,
     released: bool,
+    sidecars: &dyn Fn(&Path) -> Vec<PathBuf>,
 ) -> Result<PreparedOutput> {
     let policy = conflict_policy(req)?;
     let absent = req.dry_run && released;
+    let occupant = |path: &Path| {
+        output_occupant(operation, path)
+            .or_else(|| sidecars(path).into_iter().find(|sidecar| sidecar.exists()))
+    };
+    // A set with its sheet gone but a stale sidecar left is verified (and
+    // found broken) like one whose sheet is still there.
+    let verifiable = policy == ConflictPolicy::OverwriteInvalid
+        && (desired.exists() || sidecars(desired).iter().any(|sidecar| sidecar.exists()));
     let resolution = if absent {
         ConflictResolution::Write(desired.to_path_buf())
     } else {
-        resolve_conflict_by(desired, policy, |path| output_occupant(operation, path))?
+        resolve_conflict_by(desired, policy, occupant)?
     };
     if req.dry_run {
         let output = match &resolution {
@@ -3387,7 +4597,7 @@ async fn prepare_output_inner(
         };
         let decision = if absent {
             crate::util::PlanDecision::New
-        } else if policy == ConflictPolicy::OverwriteInvalid && desired.exists() {
+        } else if verifiable {
             match verify_existing(req, progress, desired, verify, cancel).await? {
                 VerifyOutcome::Valid => crate::util::PlanDecision::KeepValid,
                 VerifyOutcome::Invalid => crate::util::PlanDecision::RewriteInvalid,
@@ -3396,12 +4606,20 @@ async fn prepare_output_inner(
                 VerifyOutcome::Unverified(_) => crate::util::PlanDecision::Skip,
             }
         } else if matches!(&resolution, ConflictResolution::Write(p) if p == desired)
-            && output_occupant(operation, desired).is_some()
+            && occupant(desired).is_some()
         {
             crate::util::PlanDecision::Overwrite
         } else {
             crate::util::classify(desired, &resolution)
         };
+        // The real run claims only a path it writes, so the plan checks only
+        // that one, refused the way the claim would be.
+        if !matches!(
+            decision,
+            crate::util::PlanDecision::Skip | crate::util::PlanDecision::KeepValid
+        ) {
+            super::release::check_output(&output, req.ctx.output_claim.is_some())?;
+        }
         return Ok(PreparedOutput {
             output: Some(output.clone()),
             line: Some(PlanLine {
@@ -3414,19 +4632,20 @@ async fn prepare_output_inner(
             }),
             kept_valid: false,
             rewrite_invalid: false,
+            claim: None,
         });
     }
 
+    let delete_source = req.ctx.output_claim.is_some();
     match resolution {
         ConflictResolution::Write(path) => Ok(PreparedOutput {
+            claim: Some(super::release::claim_output(input, &path, delete_source)?),
             output: Some(path),
             line: None,
             kept_valid: false,
             rewrite_invalid: false,
         }),
-        ConflictResolution::Skip
-            if policy == ConflictPolicy::OverwriteInvalid && desired.exists() =>
-        {
+        ConflictResolution::Skip if verifiable => {
             match verify_existing(req, progress, desired, verify, cancel).await? {
                 VerifyOutcome::Valid => {
                     log::info!("Kept, output verified valid: {}", desired.display());
@@ -3435,6 +4654,7 @@ async fn prepare_output_inner(
                         line: None,
                         kept_valid: true,
                         rewrite_invalid: false,
+                        claim: None,
                     })
                 }
                 VerifyOutcome::Unverified(_) => {
@@ -3444,6 +4664,7 @@ async fn prepare_output_inner(
                         line: None,
                         kept_valid: false,
                         rewrite_invalid: false,
+                        claim: None,
                     })
                 }
                 VerifyOutcome::Invalid => {
@@ -3454,6 +4675,7 @@ async fn prepare_output_inner(
                         );
                     }
                     Ok(PreparedOutput {
+                        claim: Some(super::release::claim_output(input, desired, delete_source)?),
                         output: Some(desired.to_path_buf()),
                         line: None,
                         kept_valid: false,
@@ -3463,7 +4685,7 @@ async fn prepare_output_inner(
             }
         }
         ConflictResolution::Skip => {
-            let existing = output_occupant(operation, desired);
+            let existing = occupant(desired);
             log::info!(
                 "Skipped, output exists: {}",
                 existing.as_deref().unwrap_or(desired).display()
@@ -3473,6 +4695,7 @@ async fn prepare_output_inner(
                 line: None,
                 kept_valid: false,
                 rewrite_invalid: false,
+                claim: None,
             })
         }
     }
@@ -3545,10 +4768,11 @@ pub(crate) async fn dir_op<F, Fut>(
     desired: &Path,
     operation: &str,
     required_bytes: fn(&Path) -> u64,
+    cancel: CancelToken,
     run: F,
 ) -> Result<RunResponse>
 where
-    F: FnOnce(PathBuf, PathBuf) -> Fut,
+    F: FnOnce(PathBuf, PathBuf, CancelToken) -> Fut,
     Fut: std::future::Future<Output = Result<(u64, Option<RunData>)>>,
 {
     let plan = prepare_output_dir(req, input, desired, operation)?;
@@ -3558,13 +4782,13 @@ where
     if let Some(line) = plan.line {
         return Ok(planned(line));
     }
-    let resolved = stage_input(input, operation).await?;
+    let resolved = stage_input(input, operation, &cancel).await?;
     let source = staged_path(&resolved, input).to_path_buf();
     if !req.options.skip_space_check.unwrap_or(false) {
         preflight_space(&output, required_bytes(&source))?;
     }
     let started = Instant::now();
-    let (output_bytes, data) = run(source, output.clone()).await?;
+    let (output_bytes, data) = run(source, output.clone(), cancel).await?;
     Ok(
         RunResponse::ok(format!("Wrote {}", output.display()), data).with_record(dir_op_record(
             input,
@@ -3647,13 +4871,18 @@ pub(crate) fn skipped_already_done(
     )
 }
 
-/// Loads the NX keyset. A dry run falls back to an empty keyset and reports
-/// why the real one is missing, so the plan line can flag it; a real run
-/// refuses.
+/// Loads the NX keyset, searching for `prod.keys` around `basis`, the
+/// input the user passed. A dry run falls back to an empty keyset and
+/// reports why the real one is missing, so the plan line can flag it; a
+/// real run refuses.
 pub(crate) fn nx_keys_for_run(
     req: &RunRequest,
+    basis: &Path,
 ) -> Result<(crate::nintendo::nx::KeySet, Option<String>)> {
-    match crate::nintendo::nx::load_keyset(req.options.keys.as_deref()) {
+    match crate::nintendo::nx::load_keyset(
+        req.options.keys.as_deref(),
+        &crate::nintendo::nx::keys_dirs(Some(key_basis(req, basis))),
+    ) {
         Ok(keys) => Ok((keys, None)),
         Err(err) if req.dry_run => Ok((
             crate::nintendo::nx::KeySet::default(),
@@ -3763,14 +4992,19 @@ pub(crate) fn batch_exts(operation: &str) -> Result<&'static [&'static str]> {
         })
 }
 
+/// The titles of a `wup.compress` run: `options.inputs`, else `fallback`,
+/// the staged copy of `basis`.
 pub(crate) fn wup_titles(
     req: &RunRequest,
     fallback: &Path,
+    basis: &Path,
 ) -> Result<Vec<crate::nintendo::wup::TitleInput>> {
     let Some(inputs) = req.options.inputs.as_ref() else {
-        return Ok(vec![crate::nintendo::wup::TitleInput::auto(
-            fallback.to_path_buf(),
-        )]);
+        return Ok(vec![crate::nintendo::wup::TitleInput {
+            key_path: req.options.key.clone(),
+            basis: Some(basis.to_path_buf()),
+            ..crate::nintendo::wup::TitleInput::auto(fallback)
+        }]);
     };
     let mut titles = Vec::with_capacity(inputs.len());
     for input in inputs {
@@ -3789,6 +5023,7 @@ pub(crate) fn wup_titles(
                     dir: path.clone(),
                     format,
                     key_path: key.clone().or_else(|| key_path.clone()),
+                    basis: None,
                 });
             }
         }
@@ -3814,6 +5049,12 @@ pub(crate) fn wup_format(value: &str) -> Result<crate::nintendo::wup::TitleInput
         "disc" => Ok(crate::nintendo::wup::TitleInputFormat::Disc),
         other => Err(invalid_arg(format!("invalid WUP input format {other:?}"))),
     }
+}
+
+/// The path keys and seeds for `input` are looked up beside: the organize
+/// unit `input` was staged or patched from, else `input` itself.
+pub(crate) fn key_basis<'a>(req: &'a RunRequest, input: &'a Path) -> &'a Path {
+    req.ctx.key_basis.as_deref().unwrap_or(input)
 }
 
 pub(crate) fn required_input(req: &RunRequest) -> Result<PathBuf> {
@@ -3849,6 +5090,9 @@ pub(crate) fn output_or(
             &crate::info::InfoOptions {
                 keys_path,
                 parent_path: None,
+                key: req.options.key.clone(),
+                basis: Some(key_basis(req, input).to_path_buf()),
+                seeddb: req.options.seeddb.clone(),
             },
         )
         .ok();
@@ -4013,13 +5257,88 @@ mod tests {
 
     fn write_zip(archive: &Path, entries: &[(&str, &[u8])]) {
         let mut zip = zip::ZipWriter::new(std::fs::File::create(archive).unwrap());
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         for (member, data) in entries {
             zip.start_file(*member, opts).unwrap();
             zip.write_all(data).unwrap();
         }
         zip.finish().unwrap();
+    }
+
+    #[tokio::test]
+    async fn chd_compress_checks_a_3k3y_member_with_the_key_beside_its_archive_or_given() {
+        // A decrypted 3k3y dump whose region ends look encrypted: only a key
+        // that finds no partial decrypt lets its watermark be zeroed.
+        let plain = crate::sony::ps3::fs::tests::build_ps3_game_iso(None);
+        let mut image = plain.clone();
+        image[0xF70..0xF80].copy_from_slice(b"Encrypted 3K BLD");
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("Game.zip");
+        write_zip(&zip, &[("Game.iso", &image)]);
+        let sibling = dir.path().join("Game.dkey");
+        let given = dir.path().join("keys/mine.dkey");
+        std::fs::create_dir_all(given.parent().unwrap()).unwrap();
+        std::fs::write(&given, "24".repeat(16)).unwrap();
+
+        for (case, key, expected) in [
+            ("no key", None, &image),
+            ("sibling", None, &plain),
+            ("--key", Some(&given), &plain),
+        ] {
+            if case == "sibling" {
+                std::fs::write(&sibling, "24".repeat(16)).unwrap();
+            } else {
+                let _ = std::fs::remove_file(&sibling);
+            }
+            let chd = dir.path().join("Game.chd");
+            let out = dir.path().join("out.iso");
+            let compress = json!({
+                "operation": "chd.compress", "input": zip, "output": chd,
+                "options": { "key": key, "on_conflict": "overwrite", "skip_space_check": true }
+            });
+            let res = run_json(&compress.to_string(), CancelToken::new()).await;
+            assert!(res.ok, "{case}: {res:?}");
+            let extract = json!({
+                "operation": "chd.extract", "input": chd, "output": out,
+                "options": { "on_conflict": "overwrite", "skip_space_check": true }
+            });
+            let res = run_json(&extract.to_string(), CancelToken::new()).await;
+            assert!(res.ok, "{case}: {res:?}");
+            assert!(std::fs::read(&out).unwrap() == *expected, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn wup_compress_of_an_archive_finds_the_disc_key_beside_the_archive() {
+        use crate::nintendo::wup::disc::SECTOR_SIZE;
+        use crate::nintendo::wup::disc::partition_table::{
+            DECRYPTED_AREA_SIGNATURE, PARTITION_TOC_OFFSET,
+        };
+        const KEY: [u8; 16] = [0x5C; 16];
+        // An empty partition table: the key fits it, and the compress fails
+        // later for want of a game partition.
+        let mut toc = vec![0u8; SECTOR_SIZE];
+        toc[..4].copy_from_slice(&DECRYPTED_AREA_SIGNATURE);
+        crate::util::aes::aes128_cbc_encrypt_nopad(&KEY, &[0; 16], &mut toc).unwrap();
+        let mut wud = vec![0u8; PARTITION_TOC_OFFSET as usize];
+        wud.extend_from_slice(&toc);
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("Game.zip");
+        write_zip(&zip, &[("Game.wud", &wud)]);
+        let req = json!({
+            "operation": "wup.compress",
+            "input": zip,
+            "output": dir.path().join("Game.wua"),
+        })
+        .to_string();
+        let missing = "no Wii U disc key";
+
+        let res = run_json(&req, CancelToken::new()).await;
+        assert!(res.message.contains(missing), "{res:?}");
+        std::fs::write(dir.path().join("Game.key"), KEY).unwrap();
+        let res = run_json(&req, CancelToken::new()).await;
+        assert!(!res.ok && !res.message.contains(missing), "{res:?}");
     }
 
     fn write_tar(archive: &Path, gz: bool, entries: &[(&str, &[u8])]) {
@@ -4110,6 +5429,103 @@ mod tests {
         assert_eq!(bytes, (300 * 2352 + 200 * 2352 + 100 * 2048) as u64);
     }
 
+    /// An encrypted CIA named `game.cia` in `dir`, built by encrypting a
+    /// decrypted synthetic CIA through the encrypt path.
+    #[cfg(feature = "embedded-keys")]
+    async fn write_encrypted_cia(dir: &Path) -> PathBuf {
+        use crate::nintendo::ctr::test_fixtures::{
+            SYNTH_CIA_TITLE_ID, make_ncch_header_bytes, synth_cia_with_content,
+        };
+        use sha2::{Digest, Sha256};
+
+        let content = make_ncch_header_bytes(SYNTH_CIA_TITLE_ID);
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&Sha256::digest(&content));
+        let (_plain_tmp, plain) = synth_cia_with_content(
+            SYNTH_CIA_TITLE_ID,
+            vec![(0, 0, content.clone(), hash)],
+            content,
+            false,
+        );
+        let encrypted = dir.join("game.cia");
+        crate::nintendo::ctr::encrypt_rom(
+            &plain,
+            &encrypted,
+            &crate::nintendo::ctr::seed::SeedSource::default(),
+            &crate::util::NoProgress,
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
+        encrypted
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn ctr_compress_decrypt_matches_the_ctr_decrypt_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_encrypted_cia(dir.path()).await;
+        let decrypt = json!({ "operation": "ctr.decrypt", "input": input });
+        let res = run_json(&decrypt.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        let compress = json!({
+            "operation": "ctr.compress",
+            "input": input,
+            "options": { "decrypt": true }
+        });
+        let res = run_json(&compress.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+
+        let restored = dir.path().join("restored.cia");
+        crate::nintendo::ctr::z3ds::decompress_rom(
+            &dir.path().join("game.zcia"),
+            &restored,
+            &crate::util::NoProgress,
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&restored).unwrap(),
+            std::fs::read(dir.path().join("game.decrypted.cia")).unwrap()
+        );
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn ctr_compress_without_decrypt_still_refuses_an_encrypted_cia() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_encrypted_cia(dir.path()).await;
+        let req = json!({ "operation": "ctr.compress", "input": input });
+
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+
+        assert!(
+            !res.ok && res.message.contains("appears to be encrypted"),
+            "{res:?}"
+        );
+        assert!(!dir.path().join("game.zcia").exists());
+    }
+
+    #[tokio::test]
+    async fn ctr_compress_required_bytes_doubles_only_with_decrypt() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("game.cia");
+        std::fs::write(&input, vec![0u8; 4096]).unwrap();
+        let op = find_op("ctr.compress").expect("ctr.compress op");
+        let mut req: RunRequest = serde_json::from_value(json!({
+            "operation": "ctr.compress",
+            "input": input,
+        }))
+        .unwrap();
+
+        assert_eq!(required_bytes(op, &req, &input).await, file_len(&input));
+        req.options.decrypt = Some(false);
+        assert_eq!(required_bytes(op, &req, &input).await, file_len(&input));
+        req.options.decrypt = Some(true);
+        assert_eq!(required_bytes(op, &req, &input).await, 2 * file_len(&input));
+    }
+
     /// A flipped hunk byte is a verified integrity failure: the CHD's payload
     /// is incompressible noise, so its hunks are stored raw and the flip
     /// survives decode to fail the map entry's CRC-16: a mismatch verdict,
@@ -4138,6 +5554,8 @@ mod tests {
                 codecs: None,
                 level: None,
                 force: false,
+                ps3_key: None,
+                decrypt: false,
             },
             CancelToken::new(),
         )
@@ -4496,6 +5914,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pack_required_bytes_counts_folder_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("games");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("a.nsp"), [0u8; 10]).unwrap();
+        std::fs::write(folder.join("sub/b.nsp"), [0u8; 5]).unwrap();
+        let file = dir.path().join("c.nsp");
+        std::fs::write(&file, [0u8; 3]).unwrap();
+        let req = RunRequest {
+            schema: None,
+            operation: "nx.pack".to_string(),
+            input: Some(file.clone()),
+            output: None,
+            config: None,
+            preset: None,
+            options: RunOptions {
+                inputs: Some(vec![
+                    WupTitleInputOption::Path(folder),
+                    WupTitleInputOption::Path(file.clone()),
+                ]),
+                ..RunOptions::default()
+            },
+            dry_run: false,
+            ctx: Default::default(),
+        };
+
+        assert_eq!(pack_required_bytes(&req, &file), 18);
+    }
+
     /// `overwrite` removes a file at a directory output's path, so an output
     /// that names the input itself, spells it differently but resolves to it,
     /// or sits inside a directory input (a link there included) is refused,
@@ -4633,6 +6081,7 @@ mod tests {
                 verify(),
                 &CancelToken::new(),
                 false,
+                &|_| Vec::new(),
             )
             .await
             .unwrap()
@@ -4642,6 +6091,8 @@ mod tests {
         let fresh = prepare().await;
         assert!(fresh.output.is_some());
         assert!(!fresh.rewrite_invalid, "a fresh output is no rewrite");
+        // Its claim holds the path until the write it stands for is done.
+        drop(fresh);
 
         // A valid output is kept.
         std::fs::write(&desired, b"payload").unwrap();
@@ -4705,7 +6156,7 @@ mod tests {
         let iso = write_iso(dir.path(), "member.iso");
         let archive = dir.path().join("game.zip");
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("member.iso", opts).unwrap();
         zip.write_all(&std::fs::read(&iso).unwrap()).unwrap();
@@ -4724,7 +6175,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("disc.zip");
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
-        let opts: zip::write::FileOptions<'_, ()> =
+        let opts: zip::write::SimpleFileOptions =
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
         zip.start_file("game.chd", opts).unwrap();
         zip.write_all(b"not a real chd").unwrap();
@@ -5166,6 +6617,133 @@ mod tests {
             .unwrap();
         // The archive row reports the member's digests, not the zip's.
         assert_eq!(crc(zip_row), crc(iso_row));
+    }
+
+    #[test]
+    fn console_of_maps_each_family_to_its_key_console() {
+        use crate::keys::console::Console;
+        for (op, console) in [
+            ("ctr.decrypt", Some(Console::N3ds)),
+            ("ntr.encrypt", Some(Console::Nds)),
+            ("rvl.compress", Some(Console::Wii)),
+            ("rvz.decompress", Some(Console::Wii)),
+            ("wup.compress", Some(Console::WiiU)),
+            ("psp.to_iso", Some(Console::Psp)),
+            ("psx.to_pbp", Some(Console::Psp)),
+            ("xenon.convert", Some(Console::Xbox360)),
+            ("nx.decrypt", None),
+            ("vita.extract", None),
+            ("dol.compress", None),
+            ("chd.compress", None),
+            ("dat.verify", None),
+            ("info", None),
+            ("organize", None),
+            ("hash", None),
+        ] {
+            assert_eq!(console_of(op), console, "{op}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_explicit_keys_file_fails_the_op_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("game.nds");
+        std::fs::write(&input, [0u8; 0x200]).unwrap();
+        let keys = dir.path().join("notes.txt");
+        std::fs::write(&keys, "colour\n").unwrap();
+
+        let req = json!({
+            "operation": "ntr.decrypt",
+            "input": input,
+            "options": { "keys": keys }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(!res.ok, "{res:?}");
+        assert!(res.message.contains(&keys.display().to_string()), "{res:?}");
+    }
+
+    #[tokio::test]
+    async fn a_switch_only_keys_file_is_ignored_with_a_warning_by_other_ops() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("game.pkg");
+        std::fs::write(&input, [0u8; 0x200]).unwrap();
+        let keys = dir.path().join("prod.keys");
+        std::fs::write(&keys, format!("master_key_00 = {}\n", "00".repeat(16))).unwrap();
+
+        for (operation, warned) in [("vita.extract", true), ("info", false)] {
+            let req =
+                json!({ "operation": operation, "input": input, "options": { "keys": keys } });
+            let res = run_json(&req.to_string(), CancelToken::new()).await;
+            assert!(!res.message.contains("holds only Switch keys"), "{res:?}");
+            assert_eq!(
+                warnings(&res).iter().any(|w| w.contains("prod.keys")),
+                warned,
+                "{operation}: {res:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_keys_file_still_fails_the_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("game.pkg");
+        std::fs::write(&input, [0u8; 0x200]).unwrap();
+        let keys = dir.path().join("missing.keys");
+
+        let req =
+            json!({ "operation": "vita.extract", "input": input, "options": { "keys": keys } });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(!res.ok, "{res:?}");
+        assert!(res.message.contains(&keys.display().to_string()), "{res:?}");
+    }
+
+    #[tokio::test]
+    async fn the_info_op_takes_a_disc_key_given_as_keys_with_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("game.pkg");
+        std::fs::write(&input, [0u8; 0x200]).unwrap();
+        let keys = dir.path().join("game.dkey");
+        std::fs::write(&keys, "00".repeat(16)).unwrap();
+
+        let req = json!({ "operation": "info", "input": input, "options": { "keys": keys } });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(!res.message.contains("pass a disc key"), "{res:?}");
+        let warned = warnings(&res);
+        assert!(warned.iter().any(|w| w.contains("use --key")), "{res:?}");
+        // Moved to the key slot before key preparation, which then has no
+        // keys file left to ignore.
+        assert!(warned.iter().all(|w| !w.contains("ignoring")), "{res:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_key_file_on_a_console_op_is_ignored_with_a_warning_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("game.nds");
+        std::fs::write(&input, [0u8; 0x200]).unwrap();
+        let keys = dir.path().join("notes.txt");
+        std::fs::write(&keys, "colour = 00\n").unwrap();
+
+        let ignored = |res: &RunResponse| {
+            warnings(res)
+                .iter()
+                .filter(|w| w.contains(&keys.display().to_string()) && w.contains("ignoring"))
+                .count()
+        };
+        let req =
+            json!({ "operation": "ntr.decrypt", "input": input, "options": { "keys": keys } });
+        // Every run warns, and a recursive one once for all its files.
+        for _ in 0..2 {
+            let res = run_json(&req.to_string(), CancelToken::new()).await;
+            assert_eq!(ignored(&res), 1, "{res:?}");
+        }
+        std::fs::write(dir.path().join("other.nds"), [0u8; 0x200]).unwrap();
+        let req = json!({
+            "operation": "ntr.decrypt",
+            "input": dir.path(),
+            "options": { "keys": keys, "recursive": true }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert_eq!(ignored(&res), 1, "{res:?}");
     }
 
     #[tokio::test]
@@ -5707,12 +7285,17 @@ mod tests {
 
     /// A writing operation that recurses must say which output a child
     /// claims, or duplicate detection silently skips it. `cue.merge` writes
-    /// to an explicit output only; `ctr.cdn_to_cia` recurses through its own
-    /// directory walk.
+    /// to an explicit output only; `ctr.cdn_to_cia`, `wup.cdn_to_wua`,
+    /// `rvl.cdn_to_wad`, and `nx.merge` recurse through their own directory
+    /// walks.
     #[test]
     fn recursive_writing_rows_declare_their_output() {
         for op in OPS {
-            let recurses = op.batch_exts.is_some() || op.name == "ctr.cdn_to_cia";
+            let recurses = op.batch_exts.is_some()
+                || matches!(
+                    op.name,
+                    "ctr.cdn_to_cia" | "wup.cdn_to_wua" | "rvl.cdn_to_wad" | "nx.merge"
+                );
             if op.writes_output && recurses && op.name != "cue.merge" {
                 assert!(
                     op.derive_output.is_some() || op.batch_output_dir.is_some(),
@@ -5752,7 +7335,12 @@ mod tests {
             let Some(RunData::Plan(line)) = res.data else {
                 continue;
             };
-            assert_eq!(line.output, derive(&sample), "{}", op.name);
+            assert_eq!(
+                line.output,
+                derive(&RunOptions::default(), &sample),
+                "{}",
+                op.name
+            );
             compared += 1;
         }
         assert!(compared >= 10, "only {compared} rows were comparable");
@@ -5811,6 +7399,91 @@ mod tests {
         };
         assert_eq!(status("game.gcz"), Some(FileStatus::Failed), "{res:?}");
         assert_eq!(status("aaa.zip"), Some(FileStatus::Ok), "{res:?}");
+    }
+
+    #[tokio::test]
+    async fn disc_convert_already_target_requires_no_output_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("game.iso");
+        std::fs::write(
+            &input,
+            crate::nintendo::dol::test_fixtures::make_fake_gamecube_iso(0x20000),
+        )
+        .unwrap();
+        let mut req: RunRequest = serde_json::from_value(json!({
+            "operation": "dol.convert", "input": input, "options": { "format": "iso" }
+        }))
+        .unwrap();
+        let op = find_op("dol.convert").unwrap();
+        assert_eq!(required_bytes(op, &req, &input).await, 0);
+        req.options.block_size = Some(crate::nintendo::disc::gcz::DEFAULT_BLOCK_SIZE);
+        assert_eq!(required_bytes(op, &req, &input).await, file_len(&input));
+        req.options.block_size = None;
+        req.output = Some(dir.path().join("copy.iso"));
+        assert_eq!(required_bytes(op, &req, &input).await, file_len(&input));
+        // A member of a real archive is never skipped, so it needs space.
+        req.output = None;
+        let archive = dir.path().join("archive.zip");
+        write_zip(&archive, &[("game.iso", &std::fs::read(&input).unwrap())]);
+        req.input = Some(archive);
+        assert_eq!(required_bytes(op, &req, &input).await, file_len(&input));
+    }
+
+    #[tokio::test]
+    async fn disc_convert_archive_in_target_format_is_extracted() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("archive.zip");
+        let bytes = crate::nintendo::dol::test_fixtures::make_fake_gamecube_iso(0x20000);
+        write_zip(&input, &[("game.iso", &bytes)]);
+        let req = json!({
+            "operation": "dol.convert", "input": input,
+            "options": { "format": "iso", "skip_space_check": true }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        assert_eq!(res.records[0].status, FileStatus::Ok);
+        assert_eq!(std::fs::read(dir.path().join("game.iso")).unwrap(), bytes);
+        assert!(input.is_file());
+    }
+
+    #[tokio::test]
+    async fn disc_convert_batch_never_overwrites_another_walked_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = dir.path().join("game.iso");
+        let rvz = dir.path().join("game.rvz");
+        let bytes = crate::nintendo::dol::test_fixtures::make_fake_gamecube_iso(0x20000);
+        std::fs::write(&iso, &bytes).unwrap();
+        crate::nintendo::disc::rvz::compress_disc(
+            &iso,
+            &rvz,
+            RvzCompressOptions::default(),
+            &crate::util::NoProgress,
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
+        let compressed = std::fs::read(&rvz).unwrap();
+        let req = json!({
+            "operation": "dol.convert", "input": dir.path(),
+            "options": { "recursive": true, "format": "rvz", "on_conflict": "overwrite" }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        assert_eq!(res.records.len(), 2, "{res:?}");
+        let source = res
+            .records
+            .iter()
+            .find(|r| r.input_path.ends_with("game.iso"))
+            .unwrap();
+        assert_eq!(source.status, FileStatus::Skipped);
+        let target = res
+            .records
+            .iter()
+            .find(|r| r.input_path.ends_with("game.rvz"))
+            .unwrap();
+        assert_eq!(target.status, FileStatus::Skipped);
+        assert_eq!(std::fs::read(&rvz).unwrap(), compressed);
+        assert_eq!(std::fs::read(&iso).unwrap(), bytes);
     }
 
     /// `ctr.convert` maps .3ds to .cia and .cia to .3ds: converting the
@@ -6346,5 +8019,1543 @@ mod tests {
         let res = run_json(&req.to_string(), CancelToken::new()).await;
         assert!(res.ok, "{res:?}");
         assert!(dir.path().join("disc.cso").exists(), "{res:?}");
+    }
+
+    /// A CD cue set: a 300-sector MODE2/2352 bin and the sheet naming it.
+    fn write_cue_set(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+        std::fs::create_dir_all(dir).unwrap();
+        let bin = dir.join(format!("{name} (Track 1).bin"));
+        std::fs::write(&bin, vec![0u8; 2352 * 300]).unwrap();
+        let cue = dir.join(format!("{name}.cue"));
+        std::fs::write(
+            &cue,
+            format!(
+                "FILE \"{name} (Track 1).bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n"
+            ),
+        )
+        .unwrap();
+        (cue, bin)
+    }
+
+    fn warnings(res: &RunResponse) -> Vec<&str> {
+        res.events
+            .iter()
+            .filter_map(|event| match event {
+                crate::runner::models::ProgressEvent::Warn { message } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn delete_source_batch_removes_each_set_then_its_emptied_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib");
+        let (cue, bin) = write_cue_set(&lib.join("Game A"), "Game A");
+        std::fs::write(lib.join("Game A/.DS_Store"), b"junk").unwrap();
+        let (a, shared) = write_cue_set(&lib.join("Pair"), "A");
+        std::fs::copy(&a, lib.join("Pair/B.cue")).unwrap();
+        let out = dir.path().join("out");
+        let req = json!({
+            "operation": "chd.compress",
+            "input": lib,
+            "options": { "recursive": true, "delete_source": true, "output_dir": out }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        assert!(out.join("Game A/Game A.chd").is_file(), "{res:?}");
+        assert!(out.join("Pair/B.chd").is_file(), "{res:?}");
+        assert!(!cue.exists() && !bin.exists());
+        // A.cue went first and kept the bin B.cue still reads; B took it.
+        assert!(
+            warnings(&res)
+                .iter()
+                .any(|warning| warning.contains("A (Track 1).bin")
+                    && warning.contains("another scanned unit references it")),
+            "{:?}",
+            warnings(&res)
+        );
+        assert!(!shared.exists());
+        assert!(!lib.join("Game A").exists() && !lib.join("Pair").exists());
+        assert!(lib.is_dir());
+    }
+
+    #[tokio::test]
+    async fn delete_source_keeps_the_sources_of_failed_and_skipped_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |input: &Path, operation: &str, options: serde_json::Value| {
+            let mut options = options;
+            options["delete_source"] = json!(true);
+            json!({ "operation": operation, "input": input, "options": options }).to_string()
+        };
+
+        let broken = dir.path().join("Broken/Broken.cue");
+        std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+        std::fs::write(
+            &broken,
+            "FILE \"Missing.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n",
+        )
+        .unwrap();
+        let res = run_json(&run(&broken, "chd.compress", json!({})), CancelToken::new()).await;
+        assert!(!res.ok, "{res:?}");
+        assert!(broken.exists());
+
+        let (cue, bin) = write_cue_set(&dir.path().join("Done"), "Done");
+        std::fs::write(dir.path().join("Done/Done.chd"), b"old").unwrap();
+        let res = run_json(
+            &run(&cue, "chd.compress", json!({ "on_conflict": "skip" })),
+            CancelToken::new(),
+        )
+        .await;
+        assert!(res.ok, "{res:?}");
+        assert_eq!(res.records[0].status, FileStatus::Skipped, "{res:?}");
+        assert!(cue.exists() && bin.exists());
+
+        let wux = dir.path().join("Wii U/Game.wud");
+        std::fs::create_dir_all(wux.parent().unwrap()).unwrap();
+        let mut header = b"WUX0".to_vec();
+        header.extend([0x2E, 0xD0, 0x99, 0x10]);
+        header.resize(0x40, 0);
+        std::fs::write(&wux, header).unwrap();
+        let res = run_json(&run(&wux, "wup.to_wux", json!({})), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        assert_eq!(res.records[0].status, FileStatus::Skipped, "{res:?}");
+        assert!(wux.exists());
+    }
+
+    #[tokio::test]
+    async fn delete_source_dry_run_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib");
+        let (cue, bin) = write_cue_set(&lib.join("Game"), "Game");
+        let req = json!({
+            "operation": "chd.compress",
+            "input": lib,
+            "dry_run": true,
+            "options": { "recursive": true, "delete_source": true }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        assert!(cue.exists() && bin.exists());
+
+        // The continuation goes with its first part, so the batch skips it
+        // instead of failing on a part that a real run already deleted.
+        let wiiu = dir.path().join("wiiu");
+        std::fs::create_dir_all(&wiiu).unwrap();
+        for part in ["game_part1.wud", "game_part2.wud"] {
+            std::fs::write(wiiu.join(part), vec![0u8; 0x8000]).unwrap();
+        }
+        let req = json!({
+            "operation": "wup.to_wux",
+            "input": wiiu,
+            "dry_run": true,
+            "options": { "recursive": true, "delete_source": true }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        let second = res
+            .records
+            .iter()
+            .find(|record| record.input_path.ends_with("game_part2.wud"))
+            .expect("a row for the continuation");
+        assert_eq!(second.status, FileStatus::Skipped, "{second:?}");
+        assert_eq!(
+            second.error.as_deref(),
+            Some("would be deleted with the source set it belongs to")
+        );
+        assert!(wiiu.join("game_part1.wud").exists() && wiiu.join("game_part2.wud").exists());
+    }
+
+    #[tokio::test]
+    async fn delete_source_under_verify_after_needs_a_passing_output_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cue, bin) = write_cue_set(&dir.path().join("Game"), "Game");
+        let req = json!({
+            "operation": "chd.compress",
+            "input": cue,
+            "options": {
+                "delete_source": true,
+                "verify_after": true,
+                "output_dir": dir.path().join("out")
+            }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        assert!(!cue.exists() && !bin.exists());
+        assert!(!dir.path().join("Game").exists());
+
+        std::fs::create_dir_all(dir.path().join("psp")).unwrap();
+        let iso = write_iso(&dir.path().join("psp"), "game.iso");
+        let compress = json!({ "operation": "cso.compress", "input": iso });
+        let res = run_json(&compress.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        let cso = iso.with_extension("cso");
+        let req = json!({
+            "operation": "cso.decompress",
+            "input": cso,
+            "options": {
+                "delete_source": true,
+                "verify_after": true,
+                "output_dir": dir.path().join("isos")
+            }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert_eq!(res.status, RunStatus::Failed.as_i32(), "{res:?}");
+        assert_eq!(res.records[0].status, FileStatus::Failed);
+        assert_eq!(
+            res.records[0].error.as_deref(),
+            Some("source kept: no output check for this format")
+        );
+        assert!(cso.exists());
+        assert!(dir.path().join("isos/game.iso").exists());
+    }
+
+    #[tokio::test]
+    async fn delete_source_is_rejected_where_the_output_does_not_replace_the_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = write_iso(dir.path(), "game.iso");
+        let req = json!({
+            "operation": "chd.extract",
+            "input": iso,
+            "options": { "delete_source": true }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert_eq!(res.status, RunStatus::InvalidArgument.as_i32(), "{res:?}");
+        assert!(
+            res.message.contains("delete_source is not supported"),
+            "{res:?}"
+        );
+
+        let wud = dir.path().join("game.wud");
+        std::fs::write(&wud, vec![0u8; 0x8000]).unwrap();
+        let req = json!({
+            "operation": "wup.to-wux",
+            "input": wud,
+            "dry_run": true,
+            "options": { "delete_source": true }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        assert!(wud.exists());
+    }
+
+    /// The output-name collision `delete_source` guards: a second source
+    /// written onto the output of one already deleted would leave neither.
+    #[tokio::test]
+    async fn delete_source_never_writes_a_second_source_onto_a_deleted_ones_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let first = write_iso(&lib, "A.iso");
+        let second = lib.join("B.iso");
+        std::fs::write(&second, vec![0xAB; 4 * 2048]).unwrap();
+        let out = dir.path().join("out");
+        let req = json!({
+            "operation": "cso.compress",
+            "input": lib,
+            "options": {
+                "recursive": true,
+                "delete_source": true,
+                "on_conflict": "overwrite",
+                "output_template": "Same.cso",
+                "output_dir": out
+            }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(!first.exists() && second.exists(), "{res:?}");
+        let row = res
+            .records
+            .iter()
+            .find(|record| record.input_path.ends_with("B.iso"))
+            .expect("a row for the second source");
+        assert_eq!(row.status, FileStatus::Failed, "{row:?}");
+        assert!(
+            row.error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("source kept: ")
+                    && error.contains("is the only copy of")),
+            "{row:?}"
+        );
+        let restore = json!({
+            "operation": "cso.decompress",
+            "input": out.join("Same.cso"),
+            "output": dir.path().join("restored.iso")
+        });
+        let res = run_json(&restore.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        assert_eq!(
+            std::fs::read(dir.path().join("restored.iso")).unwrap(),
+            (0..4 * 2048).map(|i| i as u8).collect::<Vec<_>>()
+        );
+
+        // Two single runs, the way the GUI queues files, collide the same way.
+        let first = write_iso(dir.path(), "C.iso");
+        let second = dir.path().join("D.iso");
+        std::fs::write(&second, vec![0xCD; 4 * 2048]).unwrap();
+        let output = dir.path().join("single/Same.cso");
+        let single = |input: &Path| {
+            json!({
+                "operation": "cso.compress",
+                "input": input,
+                "output": output,
+                "options": { "delete_source": true, "on_conflict": "overwrite" }
+            })
+            .to_string()
+        };
+        let res = run_json(&single(&first), CancelToken::new()).await;
+        assert!(res.ok && !first.exists(), "{res:?}");
+        let written = std::fs::read(&output).unwrap();
+        let res = run_json(&single(&second), CancelToken::new()).await;
+        assert_eq!(res.status, RunStatus::Failed.as_i32(), "{res:?}");
+        assert!(res.message.starts_with("source kept: "), "{res:?}");
+        assert!(second.exists());
+        assert_eq!(std::fs::read(&output).unwrap(), written);
+
+        // A run that keeps its source must not replace that only copy either.
+        let keep = json!({
+            "operation": "cso.compress",
+            "input": second,
+            "output": output,
+            "options": { "on_conflict": "overwrite" }
+        });
+        let res = run_json(&keep.to_string(), CancelToken::new()).await;
+        assert!(!res.ok, "{res:?}");
+        assert!(
+            !res.message.starts_with("source kept: ")
+                && res.message.contains("is the only copy of"),
+            "{res:?}"
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), written);
+
+        // A dry run reports the refusal the real run gives.
+        let delete: serde_json::Value = serde_json::from_str(&single(&second)).unwrap();
+        for (mut req, kept) in [(delete, true), (keep, false)] {
+            req["dry_run"] = json!(true);
+            let res = run_json(&req.to_string(), CancelToken::new()).await;
+            assert_eq!(res.status, RunStatus::Failed.as_i32(), "{res:?}");
+            assert_eq!(res.message.starts_with("source kept: "), kept, "{res:?}");
+            assert!(res.message.contains("is the only copy of"), "{res:?}");
+        }
+        assert!(second.exists());
+    }
+
+    /// The only copy of a deleted source, as an earlier `delete_source` run
+    /// leaves it.
+    fn only_copy(dir: &Path, output: &Path) {
+        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+        std::fs::write(output, b"only copy").unwrap();
+        crate::runner::release::claim_output(&dir.join("Deleted.iso"), output, true)
+            .unwrap()
+            .commit();
+    }
+
+    /// Writers that resolve their output outside a conversion claim it too.
+    #[tokio::test]
+    async fn cdn_to_cia_never_replaces_the_only_copy_of_a_deleted_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let cdn = dir.path().join("title");
+        std::fs::create_dir_all(&cdn).unwrap();
+        let cia = dir.path().join("out/title.cia");
+        only_copy(dir.path(), &cia);
+        let req = json!({
+            "operation": "ctr.cdn_to_cia",
+            "input": cdn,
+            "output": cia,
+            "options": { "on_conflict": "overwrite" }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(
+            !res.ok && res.message.contains("is the only copy of"),
+            "{res:?}"
+        );
+        assert_eq!(std::fs::read(&cia).unwrap(), b"only copy");
+    }
+
+    /// A dry run checks only a path its real run would write: a skip onto
+    /// an only copy plans the skip the real run makes.
+    #[tokio::test]
+    async fn a_dry_run_skipping_an_only_copy_plans_the_skip() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = write_iso(dir.path(), "game.iso");
+        let cso = dir.path().join("out/game.cso");
+        only_copy(dir.path(), &cso);
+        let req = json!({
+            "operation": "cso.compress",
+            "input": iso,
+            "output": cso,
+            "dry_run": true,
+            "options": { "on_conflict": "skip" }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        assert_eq!(res.records[0].status, FileStatus::Skipped, "{res:?}");
+    }
+
+    /// A new file saved where a deleted source was is not that source: it
+    /// never overwrites the output left as its only copy.
+    #[tokio::test]
+    async fn delete_source_never_lets_a_new_file_at_a_deleted_path_replace_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso = write_iso(dir.path(), "C.iso");
+        let output = dir.path().join("out/C.cso");
+        let req = json!({
+            "operation": "cso.compress",
+            "input": iso,
+            "output": output,
+            "options": { "delete_source": true, "on_conflict": "overwrite" }
+        })
+        .to_string();
+        let res = run_json(&req, CancelToken::new()).await;
+        assert!(res.ok && !iso.exists(), "{res:?}");
+        let written = std::fs::read(&output).unwrap();
+        std::fs::write(&iso, vec![0xEE; 4 * 2048]).unwrap();
+        let res = run_json(&req, CancelToken::new()).await;
+        assert_eq!(res.status, RunStatus::Failed.as_i32(), "{res:?}");
+        assert!(
+            res.message.starts_with("source kept: ") && res.message.contains("is the only copy of"),
+            "{res:?}"
+        );
+        assert!(iso.exists());
+        assert_eq!(std::fs::read(&output).unwrap(), written);
+    }
+
+    /// A folder output claims nothing, but never writes over a held output
+    /// inside it.
+    #[tokio::test]
+    async fn nx_split_never_writes_into_a_folder_holding_an_only_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let nsp = dir.path().join("game.nsp");
+        std::fs::write(&nsp, b"nsp").unwrap();
+        let out = dir.path().join("split");
+        let held = out.join("Game.nsp");
+        only_copy(dir.path(), &held);
+        let req = json!({
+            "operation": "nx.split",
+            "input": nsp,
+            "output": out,
+            "dry_run": true,
+            "options": { "on_conflict": "overwrite" }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(
+            !res.ok && res.message.contains("is the only copy of"),
+            "{res:?}"
+        );
+        assert_eq!(std::fs::read(&held).unwrap(), b"only copy");
+    }
+
+    /// A delete run that failed, or kept its source, leaves the output it
+    /// claimed free for the next source.
+    #[tokio::test]
+    async fn delete_source_frees_the_output_of_a_run_that_kept_its_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("out/Same.chd");
+        let compress = |input: &Path| {
+            json!({
+                "operation": "chd.compress",
+                "input": input,
+                "output": output,
+                "options": { "delete_source": true }
+            })
+            .to_string()
+        };
+        let broken = dir.path().join("Broken.cue");
+        std::fs::write(
+            &broken,
+            "FILE \"Missing.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n",
+        )
+        .unwrap();
+        let res = run_json(&compress(&broken), CancelToken::new()).await;
+        assert!(!res.ok && broken.exists(), "{res:?}");
+        let (cue, bin) = write_cue_set(&dir.path().join("Game"), "Game");
+        let res = run_json(&compress(&cue), CancelToken::new()).await;
+        assert!(res.ok && !cue.exists() && !bin.exists(), "{res:?}");
+
+        let first = write_iso(dir.path(), "a.iso");
+        let second = dir.path().join("b.iso");
+        std::fs::write(&second, vec![0xAB; 4 * 2048]).unwrap();
+        for iso in [&first, &second] {
+            let req = json!({ "operation": "cso.compress", "input": iso });
+            assert!(run_json(&req.to_string(), CancelToken::new()).await.ok);
+        }
+        let restored = dir.path().join("isos/game.iso");
+        let decompress = |input: PathBuf, options: serde_json::Value| {
+            json!({
+                "operation": "cso.decompress",
+                "input": input,
+                "output": restored,
+                "options": options
+            })
+            .to_string()
+        };
+        let kept = json!({ "delete_source": true, "verify_after": true });
+        let res = run_json(
+            &decompress(first.with_extension("cso"), kept),
+            CancelToken::new(),
+        )
+        .await;
+        assert_eq!(res.status, RunStatus::Failed.as_i32(), "{res:?}");
+        assert!(first.with_extension("cso").exists());
+        let replace = json!({ "delete_source": true, "on_conflict": "overwrite" });
+        let res = run_json(
+            &decompress(second.with_extension("cso"), replace),
+            CancelToken::new(),
+        )
+        .await;
+        assert!(res.ok && !second.with_extension("cso").exists(), "{res:?}");
+        assert_eq!(std::fs::read(&restored).unwrap(), vec![0xAB; 4 * 2048]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_source_fails_the_record_when_a_source_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("Game");
+        let (cue, bin) = write_cue_set(&game, "Game");
+        std::fs::set_permissions(&game, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let req = json!({
+            "operation": "chd.compress",
+            "input": cue,
+            "options": { "delete_source": true, "output_dir": dir.path().join("out") }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        std::fs::set_permissions(&game, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(res.status, RunStatus::Failed.as_i32(), "{res:?}");
+        assert_eq!(res.records[0].status, FileStatus::Failed);
+        assert!(
+            res.records[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("source not removed: ")),
+            "{res:?}"
+        );
+        assert!(cue.exists() && bin.exists());
+        assert!(dir.path().join("out/Game.chd").is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_source_batch_runs_past_an_unreadable_folder_below_its_depth() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib");
+        let (cue, bin) = write_cue_set(&lib, "Game");
+        let locked = lib.join("Locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let req = json!({
+            "operation": "chd.compress",
+            "input": lib,
+            "options": {
+                "recursive": true,
+                "max_depth": 1,
+                "delete_source": true,
+                "output_dir": dir.path().join("out")
+            }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(res.ok, "{res:?}");
+        assert!(!cue.exists() && !bin.exists(), "{res:?}");
+    }
+
+    #[tokio::test]
+    async fn delete_source_skips_a_split_part_its_first_part_already_took() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = json!({
+            "operation": "wup.to_wux",
+            "input": dir.path().join("game_part2.wud"),
+            "options": { "delete_source": true }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        assert_eq!(res.records[0].status, FileStatus::Skipped);
+        assert_eq!(
+            res.records[0].error.as_deref(),
+            Some("deleted with the source set it belongs to")
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_source_batch_skips_a_track_its_sheet_took() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib");
+        let game = lib.join("Game");
+        std::fs::create_dir_all(&game).unwrap();
+        let cue = game.join("Game.cue");
+        let iso = game.join("Game.iso");
+        std::fs::write(&iso, vec![0u8; 4 * 2352]).unwrap();
+        std::fs::write(
+            &cue,
+            "FILE \"Game.iso\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n",
+        )
+        .unwrap();
+        let req = json!({
+            "operation": "chd.compress",
+            "input": lib,
+            "options": {
+                "recursive": true,
+                "delete_source": true,
+                "output_dir": dir.path().join("out")
+            }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+        let row = res
+            .records
+            .iter()
+            .find(|record| record.input_path.ends_with("Game.iso"))
+            .expect("a row for the track");
+        assert_eq!(row.status, FileStatus::Skipped, "{row:?}");
+        assert_eq!(
+            row.error.as_deref(),
+            Some("deleted with the source set it belongs to")
+        );
+        assert!(!cue.exists() && !iso.exists() && !game.exists());
+    }
+
+    #[tokio::test]
+    async fn delete_source_dry_run_keeps_what_verify_after_would_keep() {
+        let dir = tempfile::tempdir().unwrap();
+        let cso = dir.path().join("game.cso");
+        std::fs::write(&cso, b"x").unwrap();
+        let req = json!({
+            "operation": "cso.decompress",
+            "input": cso,
+            "dry_run": true,
+            "options": { "delete_source": true, "verify_after": true }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert_eq!(res.status, RunStatus::Failed.as_i32(), "{res:?}");
+        assert_eq!(res.records[0].status, FileStatus::Failed);
+        assert_eq!(
+            res.records[0].error.as_deref(),
+            Some("source kept: no output check for this format")
+        );
+        assert!(
+            warnings(&res)
+                .iter()
+                .any(|warning| warning.ends_with("no output check for this format")),
+            "{res:?}"
+        );
+    }
+
+    /// Zip the flat files of each `(folder, dir)` under that folder (an empty
+    /// folder puts them at the archive root), plus loose `(name, bytes)` entries.
+    #[cfg(feature = "embedded-keys")]
+    fn zip_cdn(zip_path: &Path, titles: &[(&str, &Path)], extra: &[(&str, &[u8])]) {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(zip_path).unwrap());
+        let opts: zip::write::SimpleFileOptions =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (folder, dir) in titles {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let name = if folder.is_empty() {
+                    name
+                } else {
+                    format!("{folder}/{name}")
+                };
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(&std::fs::read(entry.path()).unwrap())
+                    .unwrap();
+            }
+        }
+        for (name, bytes) in extra {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    fn cdn_title_zip(zip_path: &Path, title_id: u64, extra: &[(&str, &[u8])]) {
+        let src = tempfile::tempdir().unwrap();
+        crate::nintendo::ctr::test_fixtures::write_encrypted_cdn_title(
+            src.path(),
+            title_id,
+            0,
+            true,
+        );
+        zip_cdn(zip_path, &[("", src.path())], extra);
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    async fn run_cdn_to_cia(
+        input: &Path,
+        dry_run: bool,
+        options: serde_json::Value,
+    ) -> RunResponse {
+        let req = json!({
+            "operation": "ctr.cdn_to_cia",
+            "input": input,
+            "dry_run": dry_run,
+            "options": options
+        });
+        run_json(&req.to_string(), CancelToken::new()).await
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_cia_converts_the_title_in_an_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("Cool Game.zip");
+        cdn_title_zip(&zip, 0x0004_0000_0001_1100, &[]);
+
+        let res = run_cdn_to_cia(&zip, false, json!({})).await;
+        assert!(res.ok, "{res:?}");
+        let cia = dir.path().join("Cool Game.cia");
+        assert!(std::fs::metadata(&cia).unwrap().len() > 0);
+        assert!(zip.exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_cia_archive_with_decrypt_and_compress_writes_a_zcia() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("Cool Game.zip");
+        cdn_title_zip(&zip, 0x0004_0000_0001_1200, &[]);
+
+        let res = run_cdn_to_cia(&zip, false, json!({ "decrypt": true, "compress": true })).await;
+        assert!(res.ok, "{res:?}");
+        assert!(dir.path().join("Cool Game.zcia").exists());
+        assert!(!dir.path().join("Cool Game.cia").exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_cia_archive_with_two_titles_fails_naming_the_archive() {
+        use crate::nintendo::ctr::test_fixtures::write_encrypted_cdn_title;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let (a, b) = (src.path().join("a"), src.path().join("b"));
+        write_encrypted_cdn_title(&a, 0x0004_0000_0001_1300, 0, true);
+        write_encrypted_cdn_title(&b, 0x0004_0000_0001_1400, 0, true);
+        let zip = dir.path().join("Two Titles.zip");
+        zip_cdn(&zip, &[("A", &a), ("B", &b)], &[]);
+
+        let res = run_cdn_to_cia(&zip, false, json!({})).await;
+        assert!(!res.ok, "{res:?}");
+        assert!(res.message.contains("Two Titles.zip"), "{res:?}");
+        assert!(!dir.path().join("Two Titles.cia").exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_cia_archive_without_a_title_fails_naming_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("Not A Title.zip");
+        zip_cdn(&zip, &[], &[("readme.txt", b"hello")]);
+
+        let res = run_cdn_to_cia(&zip, false, json!({})).await;
+        assert!(!res.ok, "{res:?}");
+        assert!(res.message.contains("Not A Title.zip"), "{res:?}");
+        assert!(!dir.path().join("Not A Title.cia").exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_cia_recursive_converts_folders_and_archives_and_records_a_bad_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::nintendo::ctr::test_fixtures::write_encrypted_cdn_title(
+            &dir.path().join("A"),
+            0x0004_0000_0001_1500,
+            0,
+            true,
+        );
+        cdn_title_zip(&dir.path().join("B.zip"), 0x0004_0000_0001_1600, &[]);
+        zip_cdn(
+            &dir.path().join("junk.zip"),
+            &[],
+            &[("readme.txt", b"hello")],
+        );
+
+        let res = run_cdn_to_cia(dir.path(), false, json!({ "recursive": true })).await;
+        for stem in ["A", "B"] {
+            let cia = dir.path().join(format!("{stem}.cia"));
+            assert!(
+                std::fs::metadata(&cia).is_ok_and(|meta| meta.len() > 0),
+                "{stem}: {res:?}"
+            );
+        }
+        assert!(!dir.path().join("junk.cia").exists());
+        let failed: Vec<_> = res
+            .records
+            .iter()
+            .filter(|record| record.status == FileStatus::Failed)
+            .collect();
+        assert_eq!(failed.len(), 1, "{:?}", res.records);
+        assert!(failed[0].input_path.ends_with("junk.zip"), "{failed:?}");
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_cia_cleanup_removes_an_archive_holding_only_the_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("Cool Game.zip");
+        cdn_title_zip(&zip, 0x0004_0000_0001_1700, &[]);
+
+        let res = run_cdn_to_cia(&zip, false, json!({ "cleanup": true })).await;
+        assert!(res.ok, "{res:?}");
+        assert!(dir.path().join("Cool Game.cia").exists());
+        assert!(!zip.exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_cia_cleanup_keeps_an_archive_with_extra_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("Cool Game.zip");
+        cdn_title_zip(&zip, 0x0004_0000_0001_1800, &[("readme.txt", b"hello")]);
+
+        let res = run_cdn_to_cia(&zip, false, json!({ "cleanup": true })).await;
+        assert!(res.ok, "{res:?}");
+        assert!(dir.path().join("Cool Game.cia").exists());
+        assert!(zip.exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_cia_archive_dry_run_plans_the_stem_output_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("Cool Game.zip");
+        cdn_title_zip(&zip, 0x0004_0000_0001_1900, &[]);
+
+        let res = run_cdn_to_cia(&zip, true, json!({})).await;
+        assert!(res.ok, "{res:?}");
+        let data = serde_json::to_value(res.data.unwrap()).unwrap();
+        assert_eq!(
+            data["output"].as_str(),
+            dir.path().join("Cool Game.cia").to_str()
+        );
+        assert!(!dir.path().join("Cool Game.cia").exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_cia_converts_a_tar_gz_archive() {
+        use crate::nintendo::ctr::test_fixtures::write_encrypted_cdn_title;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        write_encrypted_cdn_title(src.path(), 0x0004_0000_0001_2000, 0, true);
+        let files: Vec<(String, Vec<u8>)> = std::fs::read_dir(src.path())
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect();
+        let entries: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        let archive = dir.path().join("Game.tar.gz");
+        write_tar(&archive, true, &entries);
+
+        let res = run_cdn_to_cia(&archive, false, json!({})).await;
+        assert!(res.ok, "{res:?}");
+        let cia = dir.path().join("Game.cia");
+        assert!(std::fs::metadata(&cia).is_ok_and(|meta| meta.len() > 0));
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_cia_recursive_converts_one_of_a_folder_and_archive_with_the_same_output() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::nintendo::ctr::test_fixtures::write_encrypted_cdn_title(
+            &dir.path().join("Game"),
+            0x0004_0000_0001_2100,
+            0,
+            true,
+        );
+        cdn_title_zip(&dir.path().join("Game.zip"), 0x0004_0000_0001_2200, &[]);
+
+        let res = run_cdn_to_cia(dir.path(), false, json!({ "recursive": true })).await;
+        assert!(res.ok, "{res:?}");
+        assert!(
+            std::fs::metadata(dir.path().join("Game.cia")).is_ok_and(|meta| meta.len() > 0),
+            "{res:?}"
+        );
+        assert_eq!(res.records.len(), 2, "{res:?}");
+        let skipped: Vec<_> = res
+            .records
+            .iter()
+            .filter(|record| record.status == FileStatus::Skipped)
+            .collect();
+        assert_eq!(skipped.len(), 1, "{res:?}");
+        assert!(
+            skipped[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("same output")),
+            "{res:?}"
+        );
+        assert_eq!(
+            res.records
+                .iter()
+                .filter(|record| record.status == FileStatus::Ok)
+                .count(),
+            1,
+            "{res:?}"
+        );
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_cia_forges_a_missing_ticket_for_an_archive_and_leaves_it_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        crate::nintendo::ctr::test_fixtures::write_encrypted_cdn_title(
+            src.path(),
+            0x0004_0000_0001_2300,
+            0,
+            false,
+        );
+        let zip = dir.path().join("No Ticket.zip");
+        zip_cdn(&zip, &[("", src.path())], &[]);
+        let before = std::fs::read(&zip).unwrap();
+
+        let res = run_cdn_to_cia(&zip, false, json!({ "ensure_ticket_exists": true })).await;
+        assert!(res.ok, "{res:?}");
+        let cia = dir.path().join("No Ticket.cia");
+        assert!(std::fs::metadata(&cia).is_ok_and(|meta| meta.len() > 0));
+        assert_eq!(std::fs::read(&zip).unwrap(), before);
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_cia_archive_honours_output_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("Cool Game.zip");
+        cdn_title_zip(&zip, 0x0004_0000_0001_2400, &[]);
+        let out = dir.path().join("out");
+
+        let res = run_cdn_to_cia(&zip, false, json!({ "output_dir": out })).await;
+        assert!(res.ok, "{res:?}");
+        assert!(std::fs::metadata(out.join("Cool Game.cia")).is_ok_and(|meta| meta.len() > 0));
+        assert!(!dir.path().join("Cool Game.cia").exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_cia_recursive_cleanup_removes_only_title_only_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let only = dir.path().join("A.zip");
+        let more = dir.path().join("B.zip");
+        cdn_title_zip(&only, 0x0004_0000_0001_2500, &[]);
+        cdn_title_zip(&more, 0x0004_0000_0001_2600, &[("readme.txt", b"hello")]);
+
+        let res = run_cdn_to_cia(
+            dir.path(),
+            false,
+            json!({ "recursive": true, "cleanup": true }),
+        )
+        .await;
+        assert!(res.ok, "{res:?}");
+        assert!(dir.path().join("A.cia").exists());
+        assert!(dir.path().join("B.cia").exists());
+        assert!(!only.exists());
+        assert!(more.exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_cia_cleanup_keeps_the_archive_when_the_conversion_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        crate::nintendo::ctr::test_fixtures::write_encrypted_cdn_title(
+            src.path(),
+            0x0004_0000_0001_2700,
+            0,
+            false,
+        );
+        let zip = dir.path().join("No Ticket.zip");
+        zip_cdn(&zip, &[("", src.path())], &[]);
+
+        let res = run_cdn_to_cia(&zip, false, json!({ "cleanup": true })).await;
+        assert!(!res.ok, "{res:?}");
+        assert!(res.message.contains("No Ticket.zip"), "{res:?}");
+        assert!(zip.exists());
+        assert!(!dir.path().join("No Ticket.cia").exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_cia_refuses_to_write_over_its_input_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("Cool Game.zip");
+        cdn_title_zip(&zip, 0x0004_0000_0001_2800, &[]);
+        let before = std::fs::read(&zip).unwrap();
+
+        let req = json!({
+            "operation": "ctr.cdn_to_cia",
+            "input": zip,
+            "output": zip,
+            "options": { "cleanup": true, "on_conflict": "overwrite" }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(!res.ok, "{res:?}");
+        assert_eq!(std::fs::read(&zip).unwrap(), before);
+    }
+
+    /// No multi-volume rar holding a CDN title can be built here, so the
+    /// keep decision is checked on the names that make a set.
+    #[test]
+    fn cdn_cleanup_keeps_every_multi_volume_rar() {
+        let dir = tempfile::tempdir().unwrap();
+        let touch = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"x").unwrap();
+            path
+        };
+        let first = touch("set.part1.rar");
+        let later = touch("set.part2.rar");
+        let old = touch("old.rar");
+        touch("old.r00");
+        let single = touch("single.rar");
+        let zip = touch("game.zip");
+
+        for kept in [&first, &later, &old] {
+            assert!(split_rar_note(kept).is_some(), "{}", kept.display());
+        }
+        assert!(split_rar_note(&single).is_none());
+        assert!(split_rar_note(&zip).is_none());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    const WUP_TITLE_ID: u64 = 0x0005_0000_1010_1000;
+
+    #[cfg(feature = "embedded-keys")]
+    fn wup_title_dir(
+        dir: &Path,
+        title_id: u64,
+        ticket: crate::nintendo::wup::test_fixtures::WupTicketMode,
+    ) {
+        crate::nintendo::wup::test_fixtures::write_wup_cdn_title(dir, title_id, ticket, true);
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    fn wup_title_zip(zip_path: &Path, title_id: u64, extra: &[(&str, &[u8])]) {
+        let src = tempfile::tempdir().unwrap();
+        wup_title_dir(
+            src.path(),
+            title_id,
+            crate::nintendo::wup::test_fixtures::WupTicketMode::Ticket,
+        );
+        zip_cdn(zip_path, &[("", src.path())], extra);
+    }
+
+    /// The `.wua` holds the title's one file, byte for byte.
+    #[cfg(feature = "embedded-keys")]
+    fn assert_wua_holds_the_title(wua: &Path, title_id: u64) {
+        assert!(
+            std::fs::metadata(wua).is_ok_and(|meta| meta.len() > 0),
+            "{wua:?}"
+        );
+        let mut reader = crate::zar::ZarReader::open(std::fs::File::open(wua).unwrap()).unwrap();
+        let index = reader
+            .lookup(&format!(
+                "{title_id:016x}_v{}/content/hello.bin",
+                crate::nintendo::wup::test_fixtures::TEST_TITLE_VERSION
+            ))
+            .unwrap();
+        let mut bytes = Vec::new();
+        reader.read_file(index, &mut bytes).unwrap();
+        assert_eq!(bytes, (0u8..32).collect::<Vec<_>>());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    async fn run_cdn_to_wua(
+        input: &Path,
+        dry_run: bool,
+        options: serde_json::Value,
+    ) -> RunResponse {
+        let req = json!({
+            "operation": "wup.cdn_to_wua",
+            "input": input,
+            "dry_run": dry_run,
+            "options": options
+        });
+        run_json(&req.to_string(), CancelToken::new()).await
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_converts_a_folder_with_the_raw_cdn_names() {
+        use crate::nintendo::wup::test_fixtures::WupTicketMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Cool Game");
+        wup_title_dir(&folder, WUP_TITLE_ID, WupTicketMode::Ticket);
+
+        let res = run_cdn_to_wua(&folder, false, json!({})).await;
+        assert!(res.ok, "{res:?}");
+        assert_wua_holds_the_title(&dir.path().join("Cool Game.wua"), WUP_TITLE_ID);
+        assert!(folder.join("tmd").exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_converts_the_title_in_an_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("Cool Game.zip");
+        wup_title_zip(&zip, WUP_TITLE_ID, &[]);
+
+        let res = run_cdn_to_wua(&zip, false, json!({})).await;
+        assert!(res.ok, "{res:?}");
+        assert_wua_holds_the_title(&dir.path().join("Cool Game.wua"), WUP_TITLE_ID);
+        assert!(zip.exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_converts_a_ticketless_folder_with_the_derived_key() {
+        use crate::nintendo::wup::test_fixtures::WupTicketMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("No Ticket");
+        wup_title_dir(&folder, WUP_TITLE_ID, WupTicketMode::NoTicketDerivedKey);
+
+        let res = run_cdn_to_wua(&folder, false, json!({})).await;
+        assert!(res.ok, "{res:?}");
+        assert_wua_holds_the_title(&dir.path().join("No Ticket.wua"), WUP_TITLE_ID);
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_recursive_converts_folders_and_archives_and_records_a_bad_archive() {
+        use crate::nintendo::wup::test_fixtures::WupTicketMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        wup_title_dir(&dir.path().join("A"), WUP_TITLE_ID, WupTicketMode::Ticket);
+        wup_title_zip(&dir.path().join("B.zip"), WUP_TITLE_ID + 0x100, &[]);
+        zip_cdn(
+            &dir.path().join("junk.zip"),
+            &[],
+            &[("readme.txt", b"hello")],
+        );
+
+        let res = run_cdn_to_wua(dir.path(), false, json!({ "recursive": true })).await;
+        assert_wua_holds_the_title(&dir.path().join("A.wua"), WUP_TITLE_ID);
+        assert_wua_holds_the_title(&dir.path().join("B.wua"), WUP_TITLE_ID + 0x100);
+        assert!(!dir.path().join("junk.wua").exists());
+        let failed: Vec<_> = res
+            .records
+            .iter()
+            .filter(|record| record.status == FileStatus::Failed)
+            .collect();
+        assert_eq!(failed.len(), 1, "{:?}", res.records);
+        assert!(failed[0].input_path.ends_with("junk.zip"), "{failed:?}");
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_honours_output_dir() {
+        use crate::nintendo::wup::test_fixtures::WupTicketMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Cool Game");
+        wup_title_dir(&folder, WUP_TITLE_ID, WupTicketMode::Ticket);
+        let out = dir.path().join("out");
+
+        let res = run_cdn_to_wua(&folder, false, json!({ "output_dir": out })).await;
+        assert!(res.ok, "{res:?}");
+        assert_wua_holds_the_title(&out.join("Cool Game.wua"), WUP_TITLE_ID);
+        assert!(!dir.path().join("Cool Game.wua").exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_dry_run_plans_the_output_and_writes_nothing() {
+        use crate::nintendo::wup::test_fixtures::WupTicketMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Cool Game");
+        wup_title_dir(&folder, WUP_TITLE_ID, WupTicketMode::Ticket);
+
+        let res = run_cdn_to_wua(&folder, true, json!({})).await;
+        assert!(res.ok, "{res:?}");
+        let data = serde_json::to_value(res.data.unwrap()).unwrap();
+        assert_eq!(
+            data["output"].as_str(),
+            dir.path().join("Cool Game.wua").to_str()
+        );
+        assert!(!dir.path().join("Cool Game.wua").exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_cleanup_removes_a_clean_folder_and_a_clean_archive() {
+        use crate::nintendo::wup::test_fixtures::WupTicketMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Folder Game");
+        wup_title_dir(&folder, WUP_TITLE_ID, WupTicketMode::Ticket);
+        let zip = dir.path().join("Zip Game.zip");
+        wup_title_zip(&zip, WUP_TITLE_ID + 0x100, &[]);
+
+        for input in [&folder, &zip] {
+            let res = run_cdn_to_wua(input, false, json!({ "cleanup": true })).await;
+            assert!(res.ok, "{res:?}");
+        }
+        assert_wua_holds_the_title(&dir.path().join("Folder Game.wua"), WUP_TITLE_ID);
+        assert_wua_holds_the_title(&dir.path().join("Zip Game.wua"), WUP_TITLE_ID + 0x100);
+        assert!(!folder.exists());
+        assert!(!zip.exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_cleanup_keeps_a_folder_and_an_archive_with_extra_files() {
+        use crate::nintendo::wup::test_fixtures::WupTicketMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Folder Game");
+        wup_title_dir(&folder, WUP_TITLE_ID, WupTicketMode::Ticket);
+        std::fs::write(folder.join("notes.txt"), b"hello").unwrap();
+        let zip = dir.path().join("Zip Game.zip");
+        wup_title_zip(&zip, WUP_TITLE_ID + 0x100, &[("readme.txt", b"hello")]);
+
+        for input in [&folder, &zip] {
+            let res = run_cdn_to_wua(input, false, json!({ "cleanup": true })).await;
+            assert!(res.ok, "{res:?}");
+        }
+        assert_wua_holds_the_title(&dir.path().join("Folder Game.wua"), WUP_TITLE_ID);
+        assert_wua_holds_the_title(&dir.path().join("Zip Game.wua"), WUP_TITLE_ID + 0x100);
+        assert!(folder.join("notes.txt").exists());
+        assert!(zip.exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_refuses_to_write_over_its_input_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("Cool Game.zip");
+        wup_title_zip(&zip, WUP_TITLE_ID, &[]);
+        let before = std::fs::read(&zip).unwrap();
+
+        let req = json!({
+            "operation": "wup.cdn_to_wua",
+            "input": zip,
+            "output": zip,
+            "options": { "cleanup": true, "on_conflict": "overwrite" }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(!res.ok, "{res:?}");
+        assert!(!res.message.contains("unknown operation"), "{res:?}");
+        assert_eq!(std::fs::read(&zip).unwrap(), before);
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_fails_naming_an_archive_that_holds_a_3ds_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("Three DS.zip");
+        cdn_title_zip(&zip, 0x0004_0000_0001_3000, &[]);
+
+        let res = run_cdn_to_wua(&zip, false, json!({})).await;
+        assert!(!res.ok, "{res:?}");
+        assert!(res.message.contains("Three DS.zip"), "{res:?}");
+        assert!(!dir.path().join("Three DS.wua").exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_converts_a_folder_with_the_canonical_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Cool Game");
+        crate::nintendo::wup::test_fixtures::write_wup_cdn_title(
+            &folder,
+            WUP_TITLE_ID,
+            crate::nintendo::wup::test_fixtures::WupTicketMode::Ticket,
+            false,
+        );
+
+        let res = run_cdn_to_wua(&folder, false, json!({})).await;
+        assert!(res.ok, "{res:?}");
+        assert_wua_holds_the_title(&dir.path().join("Cool Game.wua"), WUP_TITLE_ID);
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_converts_a_zip_with_the_canonical_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        crate::nintendo::wup::test_fixtures::write_wup_cdn_title(
+            src.path(),
+            WUP_TITLE_ID,
+            crate::nintendo::wup::test_fixtures::WupTicketMode::Ticket,
+            false,
+        );
+        let zip = dir.path().join("Cool Game.zip");
+        zip_cdn(&zip, &[("", src.path())], &[]);
+
+        let res = run_cdn_to_wua(&zip, false, json!({})).await;
+        assert!(res.ok, "{res:?}");
+        assert_wua_holds_the_title(&dir.path().join("Cool Game.wua"), WUP_TITLE_ID);
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_output_passes_wup_verify() {
+        use crate::nintendo::wup::test_fixtures::WupTicketMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Cool Game");
+        wup_title_dir(&folder, WUP_TITLE_ID, WupTicketMode::Ticket);
+        let res = run_cdn_to_wua(&folder, false, json!({})).await;
+        assert!(res.ok, "{res:?}");
+
+        let wua = dir.path().join("Cool Game.wua");
+        let req = json!({ "operation": "wup.verify", "input": wua });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(res.ok, "{res:?}");
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_fails_naming_a_folder_that_holds_a_3ds_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Three DS");
+        crate::nintendo::ctr::test_fixtures::write_encrypted_cdn_title(
+            &folder,
+            0x0004_0000_0001_3100,
+            0,
+            true,
+        );
+
+        let res = run_cdn_to_wua(&folder, false, json!({})).await;
+        assert!(!res.ok, "{res:?}");
+        assert!(res.message.contains("Three DS"), "{res:?}");
+        assert!(!dir.path().join("Three DS.wua").exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_cia_fails_naming_an_archive_that_holds_a_wii_u_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("Wii U Game.zip");
+        wup_title_zip(&zip, WUP_TITLE_ID, &[]);
+
+        let res = run_cdn_to_cia(&zip, false, json!({})).await;
+        assert!(!res.ok, "{res:?}");
+        assert!(res.message.contains("Wii U Game.zip"), "{res:?}");
+        assert!(!dir.path().join("Wii U Game.cia").exists());
+        assert!(!dir.path().join("Wii U Game.zcia").exists());
+    }
+
+    /// Title folders under `root` that each hold one file their WUA does
+    /// not pack: an older TMD, a bare twin of a `.app` content, and the
+    /// hashes of a content the TMD does not list.
+    #[cfg(feature = "embedded-keys")]
+    fn wup_titles_with_an_unpacked_file(root: &Path) -> [(PathBuf, u64); 3] {
+        use crate::nintendo::wup::test_fixtures::{WupTicketMode, write_wup_cdn_title};
+
+        let old_tmd = root.join("Old TMD");
+        write_wup_cdn_title(&old_tmd, WUP_TITLE_ID, WupTicketMode::Ticket, true);
+        std::fs::copy(old_tmd.join("tmd"), old_tmd.join("tmd.31")).unwrap();
+        let twin = root.join("Twin");
+        write_wup_cdn_title(&twin, WUP_TITLE_ID + 0x100, WupTicketMode::Ticket, false);
+        std::fs::copy(twin.join("00000001.app"), twin.join("00000001")).unwrap();
+        let hashes = root.join("Unlisted Hashes");
+        write_wup_cdn_title(&hashes, WUP_TITLE_ID + 0x200, WupTicketMode::Ticket, true);
+        std::fs::write(hashes.join("00000002.h3"), [0u8; 20]).unwrap();
+        [
+            (old_tmd, WUP_TITLE_ID),
+            (twin, WUP_TITLE_ID + 0x100),
+            (hashes, WUP_TITLE_ID + 0x200),
+        ]
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_cleanup_keeps_a_folder_with_a_file_the_wua_does_not_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        for (folder, title_id) in wup_titles_with_an_unpacked_file(dir.path()) {
+            let before = std::fs::read_dir(&folder).unwrap().count();
+            let res = run_cdn_to_wua(&folder, false, json!({ "cleanup": true })).await;
+            assert!(res.ok, "{res:?}");
+            assert_wua_holds_the_title(&folder.with_extension("wua"), title_id);
+            assert_eq!(
+                std::fs::read_dir(&folder).unwrap().count(),
+                before,
+                "{folder:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_cleanup_keeps_an_archive_with_a_file_the_wua_does_not_pack() {
+        let src = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for (folder, title_id) in wup_titles_with_an_unpacked_file(src.path()) {
+            let name = folder.file_name().unwrap().to_str().unwrap();
+            let zip = dir.path().join(format!("{name}.zip"));
+            zip_cdn(&zip, &[("", &folder)], &[]);
+            let res = run_cdn_to_wua(&zip, false, json!({ "cleanup": true })).await;
+            assert!(res.ok, "{res:?}");
+            assert_wua_holds_the_title(&zip.with_extension("wua"), title_id);
+            assert!(zip.exists(), "{zip:?}");
+        }
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_fails_on_an_incomplete_dump_and_cleanup_keeps_it() {
+        use crate::nintendo::wup::test_fixtures::WupTicketMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let short = dir.path().join("Short");
+        wup_title_dir(&short, WUP_TITLE_ID, WupTicketMode::Ticket);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(short.join("00000001"))
+            .unwrap()
+            .set_len(16)
+            .unwrap();
+        let zip = dir.path().join("Short Zip.zip");
+        zip_cdn(&zip, &[("", &short)], &[]);
+        let missing = dir.path().join("Missing");
+        wup_title_dir(&missing, WUP_TITLE_ID, WupTicketMode::Ticket);
+        std::fs::remove_file(missing.join("00000001")).unwrap();
+
+        for (input, detail) in [
+            (&short, "content 00000001 is 16 bytes but the TMD lists"),
+            (&zip, "content 00000001 is 16 bytes but the TMD lists"),
+            (&missing, "content 00000001 is missing"),
+        ] {
+            let res = run_cdn_to_wua(input, false, json!({ "cleanup": true })).await;
+            assert!(!res.ok, "{res:?}");
+            let name = input.file_name().unwrap().to_str().unwrap();
+            assert!(res.message.contains(name), "{res:?}");
+            assert!(res.message.contains(detail), "{res:?}");
+            assert!(res.message.contains("the dump is incomplete"), "{res:?}");
+            assert!(input.exists(), "{input:?}");
+            assert!(!input.with_extension("wua").exists(), "{input:?}");
+        }
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_fails_on_a_content_that_does_not_match_its_hash_and_cleanup_keeps_it() {
+        use crate::nintendo::wup::test_fixtures::WupTicketMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Corrupt");
+        wup_title_dir(&folder, WUP_TITLE_ID, WupTicketMode::Ticket);
+        // The zero-filled tail a preallocating downloader leaves when cut off.
+        let content = folder.join("00000001");
+        let mut bytes = std::fs::read(&content).unwrap();
+        let half = bytes.len() / 2;
+        bytes[half..].fill(0);
+        std::fs::write(&content, bytes).unwrap();
+        let zip = dir.path().join("Corrupt Zip.zip");
+        zip_cdn(&zip, &[("", &folder)], &[]);
+
+        for input in [&folder, &zip] {
+            let res = run_cdn_to_wua(input, false, json!({ "cleanup": true })).await;
+            assert!(!res.ok, "{res:?}");
+            let name = input.file_name().unwrap().to_str().unwrap();
+            assert!(res.message.contains(name), "{res:?}");
+            assert!(
+                res.message
+                    .contains("content 00000001 does not match its TMD hash: the dump is corrupt"),
+                "{res:?}"
+            );
+            assert!(input.exists(), "{input:?}");
+            assert!(!input.with_extension("wua").exists(), "{input:?}");
+        }
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn cdn_to_wua_names_a_wrong_derived_key_before_any_hash() {
+        use crate::nintendo::wup::test_fixtures::WupTicketMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Wrong Key");
+        wup_title_dir(&folder, WUP_TITLE_ID, WupTicketMode::NoTicketOtherKey);
+
+        let res = run_cdn_to_wua(&folder, false, json!({ "cleanup": true })).await;
+        assert!(!res.ok, "{res:?}");
+        assert!(res.message.contains("Wrong Key"), "{res:?}");
+        assert!(
+            res.message
+                .contains("the key derived from the title ID does not decrypt it"),
+            "{res:?}"
+        );
+        assert!(folder.exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn wup_compress_fails_on_a_truncated_nus_content_and_keeps_the_folder() {
+        use crate::nintendo::wup::test_fixtures::WupTicketMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Short");
+        wup_title_dir(&folder, WUP_TITLE_ID, WupTicketMode::Ticket);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(folder.join("00000001"))
+            .unwrap()
+            .set_len(16)
+            .unwrap();
+        let before = std::fs::read_dir(&folder).unwrap().count();
+
+        let req = json!({
+            "operation": "wup.compress",
+            "input": folder,
+            "options": { "delete_source": true }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(!res.ok, "{res:?}");
+        assert!(res.message.contains("Short"), "{res:?}");
+        assert!(
+            res.message
+                .contains("content 00000001 is 16 bytes but the TMD lists"),
+            "{res:?}"
+        );
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), before);
+        assert!(!dir.path().join("Short.wua").exists());
+    }
+
+    #[cfg(feature = "embedded-keys")]
+    #[tokio::test]
+    async fn wup_compress_with_delete_source_fails_on_a_corrupt_nus_content_and_keeps_the_folder() {
+        use crate::nintendo::wup::test_fixtures::WupTicketMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Corrupt");
+        wup_title_dir(&folder, WUP_TITLE_ID, WupTicketMode::Ticket);
+        let content = folder.join("00000001");
+        let mut bytes = std::fs::read(&content).unwrap();
+        let half = bytes.len() / 2;
+        bytes[half..].fill(0);
+        std::fs::write(&content, bytes).unwrap();
+        let before = std::fs::read_dir(&folder).unwrap().count();
+
+        let req = json!({
+            "operation": "wup.compress",
+            "input": folder,
+            "options": { "delete_source": true }
+        });
+        let res = run_json(&req.to_string(), CancelToken::new()).await;
+        assert!(!res.ok, "{res:?}");
+        assert!(res.message.contains("Corrupt"), "{res:?}");
+        assert!(
+            res.message
+                .contains("content 00000001 does not match its TMD hash: the dump is corrupt"),
+            "{res:?}"
+        );
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), before);
+        assert!(!dir.path().join("Corrupt.wua").exists());
     }
 }

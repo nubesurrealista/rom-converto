@@ -14,21 +14,29 @@ pub(crate) fn apply_config_defaults(mut req: RunRequest) -> Result<RunRequest> {
         .map_err(|err| invalid_arg(err.to_string()))?;
 
     let operation = req.operation.clone();
+    let rvz_level = !matches!(operation.as_str(), "dol.convert" | "rvl.convert")
+        || super::ops::resolve_convert_target(&req)?
+            == crate::nintendo::disc::convert::DiscFormat::Rvz;
     match operation.split_once('.').map(|(family, _)| family) {
         Some("dol") => apply_disc_defaults(
             &mut req.options,
             preset.as_ref().and_then(|p| p.dol.as_ref()),
             config.dol.as_ref(),
+            rvz_level,
         ),
         Some("rvl") => apply_disc_defaults(
             &mut req.options,
             preset.as_ref().and_then(|p| p.rvl.as_ref()),
             config.rvl.as_ref(),
+            rvz_level,
         ),
         Some("nx") => apply_nx_defaults(
             &mut req.options,
             preset.as_ref().and_then(|p| p.nx.as_ref()),
             config.nx.as_ref(),
+            // The NSZ level, mode and block size do not apply to a .nup or
+            // .nx pack.
+            operation != "nx.pack",
         ),
         Some("chd") => apply_chd_defaults(
             &mut req.options,
@@ -64,9 +72,12 @@ pub(crate) fn apply_disc_defaults(
     options: &mut RunOptions,
     top: Option<&crate::config::DiscDefaults>,
     base: Option<&crate::config::DiscDefaults>,
+    rvz_level: bool,
 ) {
     let defaults = crate::config::DiscDefaults::merge_layers(top, base);
-    fill(&mut options.level, defaults.level);
+    if rvz_level {
+        fill(&mut options.level, defaults.level);
+    }
     fill(&mut options.chunk_size, defaults.chunk_size);
     fill(&mut options.on_conflict, defaults.on_conflict);
     fill(&mut options.output_dir, defaults.output_dir);
@@ -77,14 +88,17 @@ pub(crate) fn apply_nx_defaults(
     options: &mut RunOptions,
     top: Option<&crate::config::NxDefaults>,
     base: Option<&crate::config::NxDefaults>,
+    nsz: bool,
 ) {
     let defaults = crate::config::NxDefaults::merge_layers(top, base);
-    fill(&mut options.level, defaults.level);
-    fill(&mut options.mode, defaults.mode);
-    fill(
-        &mut options.block_size_exp,
-        defaults.block_size_exp.map(u32::from),
-    );
+    if nsz {
+        fill(&mut options.level, defaults.level);
+        fill(&mut options.mode, defaults.mode);
+        fill(
+            &mut options.block_size_exp,
+            defaults.block_size_exp.map(u32::from),
+        );
+    }
     fill(&mut options.on_conflict, defaults.on_conflict);
     fill(&mut options.output_dir, defaults.output_dir);
     fill(&mut options.report, defaults.report);
@@ -149,6 +163,11 @@ pub fn apply_organize_defaults(
     fill(&mut options.dat, defaults.dat);
     fill(&mut options.move_source, defaults.move_source);
     fill(&mut options.playlists, defaults.playlists);
+    fill(&mut options.bundle, defaults.bundle);
+    fill(&mut options.no_trim, defaults.no_trim);
+    fill(&mut options.no_migrate, defaults.no_migrate);
+    fill(&mut options.no_decrypt, defaults.no_decrypt);
+    fill(&mut options.no_compress, defaults.no_compress);
     fill(&mut options.filter_regex, defaults.filter_regex);
     fill(
         &mut options.filter_regex_exclude,
@@ -178,6 +197,7 @@ pub fn apply_organize_defaults(
     fill(&mut options.dir_letter_group, defaults.dir_letter_group);
     fill(&mut options.multi_disc_dirs, defaults.multi_disc_dirs);
     fill(&mut options.zip_format, defaults.zip_format);
+    fill(&mut options.archive_format, defaults.archive_format);
     fill(&mut options.zip_exclude, defaults.zip_exclude);
     fill(&mut options.link_mode, defaults.link_mode);
     fill(&mut options.symlink_relative, defaults.symlink_relative);
@@ -192,5 +212,36 @@ pub fn apply_organize_defaults(
 pub(crate) fn fill<T>(slot: &mut Option<T>, value: Option<T>) {
     if slot.is_none() {
         *slot = value;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn nx_pack_skips_the_nsz_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("rom-converto.toml");
+        std::fs::write(
+            &config,
+            "[nx]\nlevel = 18\nmode = \"block\"\non_conflict = \"skip\"\n",
+        )
+        .unwrap();
+        for (operation, level, mode) in [
+            ("nx.compress", Some(18), Some("block")),
+            ("nx.pack", None, None),
+        ] {
+            let req: RunRequest =
+                serde_json::from_value(json!({ "operation": operation, "config": config }))
+                    .unwrap();
+
+            let options = apply_config_defaults(req).unwrap().options;
+
+            assert_eq!(options.level, level, "{operation}");
+            assert_eq!(options.mode.as_deref(), mode, "{operation}");
+            assert_eq!(options.on_conflict.as_deref(), Some("skip"), "{operation}");
+        }
     }
 }

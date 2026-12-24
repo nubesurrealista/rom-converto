@@ -1,15 +1,17 @@
 use crate::commands::info_command::InfoCommand;
-use crate::commands::{BatchArgs, ConflictArgs, OutputArgs};
+use crate::commands::{BatchArgs, ConflictArgs, KeysArgs, OutputArgs, SourceArgs};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 use crate::commands::support::{
-    ALL_IMAGE_EXTS, DispatchCtx, print_rvz_structure, require_dir, require_info_input,
-    require_input, resolve_migrate_opts, save_dol_banner, verify_gate,
+    ALL_IMAGE_EXTS, DispatchCtx, print_rvz_structure, require_dir, require_input,
+    resolve_migrate_opts, save_dol_banner, verify_gate,
 };
 use crate::util::{ensure_input_exists, ok_str, resolve_policy};
 use crate::{batch, config, info_print};
 use anyhow::Result;
+use rom_converto_lib::keys::console::prepare;
+use rom_converto_lib::nintendo::disc::convert::DiscFormat;
 use rom_converto_lib::nintendo::disc::legacy::{
     DOL_MIGRATE_FORMATS, detect_legacy_format, ensure_format_allowed,
 };
@@ -22,6 +24,7 @@ use rom_converto_lib::util::{CancelToken, oversized_rvz_chunk};
 #[derive(Subcommand, Debug, Eq, PartialEq)]
 pub enum DolCommands {
     Compress(CompressDiscCommand),
+    Convert(ConvertDiscCommand),
     Migrate(MigrateDiscCommand),
     Decompress(DecompressDiscCommand),
     Verify(VerifyDiscCommand),
@@ -59,7 +62,12 @@ pub struct MigrateDiscCommand {
 
     /// Zstandard compression level (signed, negative levels allowed).
     /// Defaults to 22 (archive quality)
-    #[arg(long, short = 'l')]
+    #[arg(
+        long,
+        short = 'l',
+        allow_hyphen_values = true,
+        value_parser = clap::value_parser!(i32).range(-22..=22)
+    )]
     pub level: Option<i32>,
 
     /// RVZ chunk size in bytes. Must be a power of two between 32 KiB
@@ -78,6 +86,9 @@ pub struct MigrateDiscCommand {
     /// Migrate every GCZ and NKit image found in the INPUT directory (detected by content)
     #[arg(long, short = 'R', default_value_t = false)]
     pub recursive: bool,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
 }
 
 /// Verify a GameCube disc image
@@ -105,6 +116,9 @@ pub struct VerifyDiscCommand {
     /// Maximum directory depth when --recursive is set. 1 = top level only. Omit for unlimited
     #[arg(long = "max-depth", value_name = "N", requires = "recursive")]
     pub max_depth: Option<usize>,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
 }
 
 /// Compress a GameCube disc image to RVZ
@@ -136,7 +150,12 @@ pub struct CompressDiscCommand {
     pub out: OutputArgs,
 
     /// Zstandard compression level (signed, negative levels allowed). Defaults to 22 (archive quality). Lower values trade ratio for speed; Dolphin's documented suggestion is 5
-    #[arg(long, short = 'l', value_parser = clap::value_parser!(i32).range(-22..=22))]
+    #[arg(
+        long,
+        short = 'l',
+        allow_hyphen_values = true,
+        value_parser = clap::value_parser!(i32).range(-22..=22)
+    )]
     pub level: Option<i32>,
 
     /// Chunk size in bytes. Must be a power of two between 32 KiB and 2 MiB. Defaults to 128 KiB (matches Dolphin's RVZ default)
@@ -152,16 +171,83 @@ pub struct CompressDiscCommand {
 
     #[command(flatten)]
     pub batch: BatchArgs,
+
+    #[command(flatten)]
+    pub source: SourceArgs,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
 }
 
-/// Decompress an RVZ GameCube disc image back to ISO
+/// Convert a GameCube disc image to ISO, GCZ, or RVZ
 #[derive(Parser, Debug, Clone, Eq, PartialEq)]
 #[command(
-    long_about = "Decompress an RVZ GameCube disc image back to ISO\n\nOutput defaults to the input path with extension replaced by .iso.",
+    long_about = "Convert a GameCube disc image to ISO, GCZ, or RVZ\n\nSupported input: .iso, .gcm, .rvz, .gcz, .nkit.iso, and .nkit.gcz. Output defaults to the input path with the target extension; the .nkit suffix is removed. The default target is ISO. Plain inputs already in the target format are skipped unless an output or encoding option is set.",
+    after_long_help = "EXAMPLES:\n  Restore ISO:     rom-converto dol convert game.gcz\n  Compress RVZ:    rom-converto dol convert game.iso --format rvz\n  Explicit output: rom-converto dol convert game.nkit.iso game.gcz\n  Whole directory: rom-converto dol convert -R ./roms --format rvz --output-dir ./rvz\n"
+)]
+pub struct ConvertDiscCommand {
+    /// Input disc image path, or a directory with --recursive
+    #[arg(value_name = "INPUT")]
+    pub input: PathBuf,
+
+    /// Output path (ignored with --recursive)
+    #[arg(value_name = "OUTPUT")]
+    pub output: Option<PathBuf>,
+
+    /// Output path (ignored with --recursive)
+    #[arg(
+        short = 'o',
+        long = "output",
+        value_name = "OUTPUT",
+        conflicts_with = "output"
+    )]
+    pub output_flag: Option<PathBuf>,
+
+    /// Target format (defaults to iso)
+    #[arg(long, value_parser = ["iso", "gcz", "rvz"])]
+    pub format: Option<String>,
+
+    /// RVZ Zstandard level, -22 through 22 (defaults to 22)
+    #[arg(long, short = 'l', allow_hyphen_values = true)]
+    pub level: Option<i32>,
+
+    /// RVZ chunk size in bytes, power of two between 32 KiB and 2 MiB (defaults to 128 KiB)
+    #[arg(long)]
+    pub chunk_size: Option<u32>,
+
+    /// GCZ block size in bytes, power of two between 32 KiB and 2 MiB (defaults to 128 KiB)
+    #[arg(long)]
+    pub block_size: Option<u32>,
+
+    /// Skip the integrity pass on GCZ and NKit inputs
+    #[arg(long)]
+    pub skip_verify: bool,
+
+    #[command(flatten)]
+    pub out: OutputArgs,
+
+    #[command(flatten)]
+    pub conflict: ConflictArgs,
+
+    /// Convert every .iso, .gcm, .rvz and .gcz found in the INPUT directory and its subdirectories
+    #[arg(long, short = 'R')]
+    pub recursive: bool,
+
+    #[command(flatten)]
+    pub batch: BatchArgs,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
+}
+
+/// Decompress a GameCube disc image to ISO
+#[derive(Parser, Debug, Clone, Eq, PartialEq)]
+#[command(
+    long_about = "Decompress an RVZ, GCZ, or NKit GameCube disc image to ISO\n\nSupported input: .rvz, .gcz, .nkit.iso, and .nkit.gcz. Output defaults to the input path with extension replaced by .iso, removing the .nkit suffix.",
     after_long_help = "EXAMPLES:\n  Single file:     rom-converto dol decompress game.rvz\n  Explicit output: rom-converto dol decompress game.rvz game.iso\n  Whole directory: rom-converto dol decompress -R ./rvz --output-dir ./roms\n"
 )]
 pub struct DecompressDiscCommand {
-    /// Input RVZ file path, or a directory with --recursive
+    /// Input disc image path (.rvz, .gcz, .nkit.iso, .nkit.gcz), or a directory with --recursive
     #[arg(value_name = "INPUT")]
     pub input: PathBuf,
 
@@ -181,15 +267,25 @@ pub struct DecompressDiscCommand {
     #[command(flatten)]
     pub out: OutputArgs,
 
+    /// Skip the integrity pass on GCZ and NKit inputs
+    #[arg(long)]
+    pub skip_verify: bool,
+
     #[command(flatten)]
     pub conflict: ConflictArgs,
 
-    /// Decompress every .rvz found in the INPUT directory and its subdirectories
+    /// Decompress every .rvz and .gcz found in the INPUT directory and its subdirectories
     #[arg(long, short = 'R', default_value_t = false)]
     pub recursive: bool,
 
     #[command(flatten)]
     pub batch: BatchArgs,
+
+    #[command(flatten)]
+    pub source: SourceArgs,
+
+    #[command(flatten)]
+    pub keys: KeysArgs,
 }
 
 /// Runs one `dol` subcommand.
@@ -216,6 +312,50 @@ pub async fn run(command: DolCommands, ctx: DispatchCtx<'_>) -> Result<()> {
         dry_run,
     };
     match command {
+        DolCommands::Convert(cmd) => {
+            let eff = &effective.dol;
+            require_input(&cmd.input, cmd.recursive)?;
+            let output = cmd.output_flag.or(cmd.output);
+            let format = cmd
+                .format
+                .as_deref()
+                .and_then(|format| format.parse().ok())
+                .or_else(|| output.as_deref().and_then(DiscFormat::from_extension))
+                .unwrap_or(DiscFormat::Iso);
+            let mut options = RunOptions::from(batch::Common {
+                recursive: cmd.recursive,
+                output_dir: cmd.out.output_dir.or_else(|| eff.output_dir.clone()),
+                output_template: cmd.out.output_template,
+                max_depth: cmd.batch.max_depth,
+                report: cmd.batch.report.or_else(|| eff.report.clone()),
+                policy: resolve_policy(
+                    cmd.conflict.on_conflict,
+                    cmd.conflict.force,
+                    config::policy_fallback(&eff.on_conflict)?,
+                ),
+                skip_space_check,
+            });
+            options.format = cmd.format;
+            options.level = if format == DiscFormat::Rvz {
+                cmd.level.or(eff.level)
+            } else {
+                cmd.level
+            };
+            options.chunk_size = cmd.chunk_size.or(eff.chunk_size);
+            options.block_size = cmd.block_size;
+            options.skip_verify = Some(cmd.skip_verify);
+            if format == DiscFormat::Rvz
+                && let Some(msg) = oversized_rvz_chunk(
+                    options
+                        .chunk_size
+                        .unwrap_or(RvzCompressOptions::default().chunk_size),
+                )
+            {
+                log::warn!("{msg}");
+            }
+            options.keys = cmd.keys.keys;
+            batch::run(&run, "dol.convert", cmd.input, output, options).await?;
+        }
         DolCommands::Compress(cmd) => {
             let eff = &effective.dol;
             require_input(&cmd.input, cmd.recursive)?;
@@ -250,6 +390,8 @@ pub async fn run(command: DolCommands, ctx: DispatchCtx<'_>) -> Result<()> {
             });
             options.level = Some(level);
             options.chunk_size = Some(chunk_size);
+            cmd.source.apply(&mut options);
+            options.keys = cmd.keys.keys;
             batch::run(
                 &run,
                 "dol.compress",
@@ -281,6 +423,7 @@ pub async fn run(command: DolCommands, ctx: DispatchCtx<'_>) -> Result<()> {
             options.level = Some(opts.compression_level);
             options.chunk_size = Some(opts.chunk_size);
             options.skip_verify = Some(cmd.skip_verify);
+            options.keys = cmd.keys.keys;
             batch::run(
                 &run,
                 "dol.migrate",
@@ -293,7 +436,7 @@ pub async fn run(command: DolCommands, ctx: DispatchCtx<'_>) -> Result<()> {
         DolCommands::Decompress(cmd) => {
             let eff = &effective.dol;
             require_input(&cmd.input, cmd.recursive)?;
-            let options = RunOptions::from(batch::Common {
+            let mut options = RunOptions::from(batch::Common {
                 recursive: cmd.recursive,
                 output_dir: cmd.out.output_dir.or_else(|| eff.output_dir.clone()),
                 output_template: cmd.out.output_template,
@@ -306,6 +449,9 @@ pub async fn run(command: DolCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 ),
                 skip_space_check,
             });
+            options.skip_verify = Some(cmd.skip_verify);
+            cmd.source.apply(&mut options);
+            options.keys = cmd.keys.keys;
             batch::run(
                 &run,
                 "dol.decompress",
@@ -322,6 +468,7 @@ pub async fn run(command: DolCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                     &progress,
                     &total_progress,
                     &cmd.input,
+                    cmd.keys.keys.as_deref(),
                     cmd.full,
                     cmd.max_depth,
                     &cancel,
@@ -329,9 +476,11 @@ pub async fn run(command: DolCommands, ctx: DispatchCtx<'_>) -> Result<()> {
                 .await?
             } else {
                 ensure_input_exists(&cmd.input)?;
+                prepare(cmd.keys.keys.as_deref(), Some(&cmd.input), None)?;
                 let resolved = rom_converto_lib::util::resolve_input(
                     &cmd.input,
                     &["iso", "gcm", "gcz", "rvz"],
+                    &cancel,
                 )?;
                 let input = resolved.path();
                 verify_gate(input, DOL_MIGRATE_FORMATS)?;
@@ -360,12 +509,8 @@ pub async fn run(command: DolCommands, ctx: DispatchCtx<'_>) -> Result<()> {
             }
         }
         DolCommands::Info(cmd) => {
-            if cmd.keys.is_some() {
-                anyhow::bail!("--keys is only supported by nx, wup, and ps3 info");
-            }
-            let input = require_info_input(&cmd.input)?;
-            ensure_input_exists(input)?;
-            let resolved = rom_converto_lib::util::resolve_input(input, ALL_IMAGE_EXTS)?;
+            let input = cmd.prepared_input(None)?;
+            let resolved = rom_converto_lib::util::resolve_input(input, ALL_IMAGE_EXTS, &cancel)?;
             let info = rom_converto_lib::nintendo::dol::info::read_info(resolved.path())?;
             if let Some(dir) = &cmd.save_icon {
                 save_dol_banner(&info, dir)?;
@@ -428,6 +573,40 @@ mod tests {
     fn migrate_rejects_deep_flag() {
         let result = Harness::try_parse_from(["bin", "migrate", "game.gcz", "--deep"]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn compress_and_migrate_accept_levels_in_range() {
+        let cases: [(&[&str], i32); 5] = [
+            (&["-l", "-5"], -5),
+            (&["--level", "-5"], -5),
+            (&["-l=-5"], -5),
+            (&["-l=-22"], -22),
+            (&["-l", "22"], 22),
+        ];
+        for (level, expected) in cases {
+            let h = Harness::parse_from([&["bin", "compress", "game.iso"][..], level].concat());
+            let DolCommands::Compress(c) = h.cmd else {
+                panic!("expected Compress");
+            };
+            assert_eq!(c.level, Some(expected));
+            let h = Harness::parse_from([&["bin", "migrate", "game.gcz"][..], level].concat());
+            let DolCommands::Migrate(c) = h.cmd else {
+                panic!("expected Migrate");
+            };
+            assert_eq!(c.level, Some(expected));
+        }
+    }
+
+    #[test]
+    fn compress_and_migrate_reject_level_out_of_range() {
+        for sub in ["compress", "migrate"] {
+            for level in ["-23", "23"] {
+                let err =
+                    Harness::try_parse_from(["bin", sub, "game.iso", "-l", level]).unwrap_err();
+                assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+            }
+        }
     }
 
     #[test]

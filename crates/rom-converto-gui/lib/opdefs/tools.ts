@@ -2,10 +2,15 @@ import { watch } from "vue";
 import { useHashStore } from "~/stores/hash";
 import { usePlaylistStore } from "~/stores/playlist";
 import { useCueMergeStore } from "~/stores/cue-merge";
+import { usePatchApplyStore } from "~/stores/patch-apply";
 import { useCtrCdnToCiaStore } from "~/stores/ctr-cdn-to-cia";
+import { useWupCdnToWuaStore } from "~/stores/wup-cdn-to-wua";
+import { useRvlCdnToWadStore } from "~/stores/rvl-cdn-to-wad";
 import { useCtrGenerateTicketStore } from "~/stores/ctr-generate-ticket";
 import { useNxMergeStore } from "~/stores/nx-merge";
 import { useNxSplitStore } from "~/stores/nx-split";
+import { useNxExtractStore } from "~/stores/nx-extract";
+import { useNxRebuildStore } from "~/stores/nx-rebuild";
 import { useCtrBundleStore } from "~/stores/ctr-bundle";
 import { useCtrUnbundleStore } from "~/stores/ctr-unbundle";
 import {
@@ -13,13 +18,18 @@ import {
 	deriveCtrBundlePath,
 	deriveCtrUnbundleDir,
 	deriveMergedCuePath,
+	deriveNxExtractDir,
 	deriveNxMergedPath,
 	deriveNxSplitDir,
+	derivePatchedPath,
 	dirName,
+	hasArchiveExt,
+	stripArchiveExt,
 	withOutputDir,
 } from "~/composables/useDerivedPath";
+import type { RunOptions } from "~/types";
 import { nxKeysColor, nxKeysDisplay } from "./nx-keys";
-import { NX_KEYS_AUTO, NX_KEYS_TOOLTIP, directoryConflict, directoryOutputRows, runArgs, type OpDef, type OpStore, type RunPayload } from "./types";
+import { NX_KEYS_AUTO, NX_KEYS_TOOLTIP, commonOptions, directoryConflict, directoryOutputRows, runArgs, runnerDerivedOutput, type OpDef, type OpStore, type RunPayload } from "./types";
 
 const ARCHIVE_EXTS = ["zip", "7z", "rar", "tar", "tgz", "gz"];
 
@@ -291,6 +301,80 @@ const merge: OpDef = {
 	chips: (store) => `onConflict:${store.onConflict}`,
 };
 
+// Empty until a patch is chosen (and for archives, which the runner refuses),
+// so neither the staged row nor the echo shows a bogus output.
+function patchedOutput(input: string, store: OpStore): string {
+	const name = derivePatchedPath(input, store.patchFile);
+	return name ? withOutputDir(name, store.outputDir) : "";
+}
+
+const patchApply: OpDef = {
+	op: "tools",
+	console: "patch",
+	opLabel: "Tools",
+	storeId: "patch-apply",
+	useStore: () => usePatchApplyStore(),
+	command: "cmd_run",
+	resultKind: "convert",
+
+	title: "Apply patch",
+	subtitle: "Applies an IPS, BPS, UPS, PPF, APS, RUP or xdelta patch to a ROM.",
+	dropText: "Drop the ROM to patch",
+	acceptedExts: [],
+	singleInput: true,
+	fields: [
+		{
+			kind: "file",
+			key: "patchFile",
+			label: "Patch file",
+			filters: [{ name: "Patch files", extensions: ["aps", "bps", "ebp", "ips", "ips32", "ppf", "rup", "ups", "vcdiff", "xd3", "xdelta", "xdelta3"] }],
+			placeholder: "Choose a patch file",
+			display: (store) => store.patchFile ? basename(store.patchFile) : "",
+			tooltip: "The patch to apply. BPS, UPS and RUP patches carry a source checksum and refuse a ROM that does not match; APS and PPF 2.0 check the source size; IPS has no source check.",
+		},
+	],
+	note: "The patched copy is named after the patch with the ROM's extension (with a (patched) suffix when the names match) and goes into the chosen directory, or beside the ROM. The ROM itself is never modified. Archives are not accepted. Extract the ROM first.",
+	outputRows: [
+		{
+			kind: "directory",
+			label: "Directory",
+			display: (store) => store.outputDir || "",
+			placeholder: "Same as source",
+			value: (store) => store.outputDir,
+			set: (store, value) => {
+				store.outputDir = value;
+			},
+			tooltip: "Where the patched file is written. Leave empty to write it next to the source file.",
+		},
+		{
+			kind: "template",
+			label: "Template",
+			display: (store) => store.outputTemplate || "",
+			placeholder: "None",
+			set: (store, value) => { store.outputTemplate = value; },
+			tooltip:
+				"Optional filename pattern built from tokens like {title}, {titleId}, {region}, {console}, {serial}, {version}, {displayVersion}, {contentType}, {baseTitleId}, {disc}, {contentId}, {ext}, and {basename}. The tokens describe the ROM, not the patch, so pair a template with a different Directory: a name that lands on the ROM itself is refused.",
+		},
+	],
+	showConflict: true,
+	showDryRun: true,
+	actionNote: "Runs in the global queue like everything else.",
+
+	deriveOutput: (input, store) => patchedOutput(input, store),
+	buildArgs: (store, item, taskId) => {
+		const derived = runnerDerivedOutput(store, item.path, (input) => derivePatchedPath(input, store.patchFile));
+		return runArgs(
+			"patch.apply",
+			item.path,
+			store.patchFile ? derived.output : null,
+			{ ...derived.options, ...commonOptions(store), patch_file: store.patchFile || null },
+			false,
+			taskId,
+		);
+	},
+	chips: (store) => `${store.patchFile ? basename(store.patchFile) : "no patch"} · onConflict:${store.onConflict}`,
+};
+
 const cdn2cia: OpDef = {
 	op: "tools",
 	console: "cdn2cia",
@@ -301,10 +385,11 @@ const cdn2cia: OpDef = {
 	resultKind: "text",
 
 	title: "Convert CDN to CIA",
-	subtitle: "Builds an installable .cia file from a Nintendo CDN content directory.",
-	dropText: "Drop a CDN content directory",
+	subtitle: "Builds an installable .cia file from a Nintendo CDN content directory or archive.",
+	dropText: "Drop a CDN content directory or archive",
 	acceptedExts: [],
-	browseDirectory: true,
+	browseAlsoDirectory: true,
+	browseFilters: [{ name: "CDN archive", extensions: ARCHIVE_EXTS }],
 	progressKey: "cdn-to-cia",
 
 	fields: [
@@ -326,19 +411,19 @@ const cdn2cia: OpDef = {
 			kind: "toggle",
 			key: "ensureTicket",
 			label: "Generate ticket",
-			tooltip: "Generates a ticket file in the CDN directory if one is missing. A generated ticket is not official and will not work on a stock 3DS, but works fine on emulators and custom firmware.",
+			tooltip: "Generates a ticket file in the CDN directory if one is missing. An archive is left unchanged; the ticket is generated for the conversion only. A generated ticket is not official and will not work on a stock 3DS, but works fine on emulators and custom firmware.",
 		},
 		{
 			kind: "toggle",
 			key: "recursive",
 			label: "Recursive",
-			tooltip: "Converts every CDN content subdirectory found, not just the top-level one.",
+			tooltip: "Converts each title folder and CDN title archive directly inside the folder.",
 		},
 		{
 			kind: "toggle",
 			key: "cleanup",
 			label: "Cleanup",
-			tooltip: "Deletes the original CDN content files after the CIA is created.",
+			tooltip: "Deletes the original CDN content files after the CIA is created. An archive is removed only when it holds nothing but the title, and a multi-volume rar set is always kept.",
 		},
 	],
 	outputRows: [
@@ -371,10 +456,14 @@ const cdn2cia: OpDef = {
 	// Recursive runs write one CIA per title folder, so neither an explicit
 	// file nor the batch may pin an output path; the directory row is the only
 	// placement control then.
-	deriveOutput: (input, store) =>
-		store.recursive ? "" : withOutputDir(store.output || `${input}.cia`, store.outputDir || dirName(input)),
+	// An archive is always a single title, so Recursive only applies to folders.
+	deriveOutput: (input, store) => {
+		if (hasArchiveExt(input)) return withOutputDir(store.output || `${stripArchiveExt(input)}.cia`, store.outputDir || dirName(input));
+		return store.recursive ? "" : withOutputDir(store.output || `${input}.cia`, store.outputDir || dirName(input));
+	},
 	buildArgs: (store, item, taskId) => {
-		const explicit = !!store.output && !store.recursive;
+		const recursive = store.recursive && !hasArchiveExt(item.path);
+		const explicit = !!store.output && !recursive;
 		return runArgs(
 			"ctr.cdn_to_cia",
 			item.path,
@@ -384,7 +473,7 @@ const cdn2cia: OpDef = {
 				decrypt: store.decrypt,
 				compress: store.compress,
 				cleanup: store.cleanup,
-				recursive: store.recursive,
+				recursive,
 				ensure_ticket_exists: store.ensureTicket,
 				on_conflict: store.onConflict,
 				skip_space_check: store.skipSpaceCheck,
@@ -396,6 +485,174 @@ const cdn2cia: OpDef = {
 	chips: (store) => [store.decrypt && "decrypt", store.compress && "compress", store.ensureTicket && "ticket"]
 		.filter(Boolean)
 		.join("+"),
+};
+
+const cdn2wua: OpDef = {
+	op: "tools",
+	console: "cdn2wua",
+	opLabel: "Tools",
+	storeId: "wup-cdn-to-wua",
+	useStore: useWupCdnToWuaStore,
+	command: "cmd_run",
+	resultKind: "text",
+
+	title: "Convert CDN to WUA",
+	subtitle: "Builds a .wua file from a Wii U CDN folder or archive.",
+	dropText: "Drop a Wii U CDN folder or archive",
+	acceptedExts: [],
+	browseAlsoDirectory: true,
+	browseFilters: [{ name: "CDN archive", extensions: ARCHIVE_EXTS }],
+	progressKey: "cdn-to-wua",
+
+	fields: [
+		{
+			kind: "toggle",
+			key: "recursive",
+			label: "Recursive",
+			tooltip: "Converts each title folder and Wii U CDN title archive directly inside the folder.",
+		},
+		{
+			kind: "toggle",
+			key: "cleanup",
+			label: "Cleanup",
+			tooltip: "Deletes the original Wii U CDN files after the WUA is created. An archive is removed only when it holds nothing but the title, and a multi-volume rar set is always kept.",
+		},
+	],
+	outputRows: [
+		{
+			kind: "directory",
+			label: "Directory",
+			display: (store) => store.outputDir || "",
+			placeholder: "Same as source",
+			value: (store) => store.outputDir,
+			set: (store, value) => {
+				store.outputDir = value;
+			},
+			tooltip: "Directory the WUA file is written into.",
+		},
+		{
+			kind: "save",
+			label: "File",
+			display: (store) => (store.recursive ? "" : store.output),
+			placeholder: "Automatic",
+			set: setSavedFile,
+			filters: [{ name: "WUA", extensions: ["wua"] }],
+			tooltip: "Filename for the output WUA file. With Recursive on, every title folder writes its own WUA.",
+		},
+	],
+
+	showConflict: true,
+	showDryRun: false,
+	actionNote: "Runs in the global queue like everything else.",
+
+	// An archive is always a single title, so Recursive only applies to folders.
+	deriveOutput: (input, store) => {
+		if (hasArchiveExt(input)) return withOutputDir(store.output || `${stripArchiveExt(input)}.wua`, store.outputDir || dirName(input));
+		return store.recursive ? "" : withOutputDir(store.output || `${input}.wua`, store.outputDir || dirName(input));
+	},
+	buildArgs: (store, item, taskId) => {
+		const recursive = store.recursive && !hasArchiveExt(item.path);
+		const explicit = !!store.output && !recursive;
+		return runArgs(
+			"wup.cdn_to_wua",
+			item.path,
+			explicit ? withOutputDir(store.output, store.outputDir || dirName(item.path)) : null,
+			{
+				output_dir: explicit ? null : store.outputDir || null,
+				cleanup: store.cleanup,
+				recursive,
+				on_conflict: store.onConflict,
+				skip_space_check: store.skipSpaceCheck,
+			},
+			false,
+			taskId,
+		);
+	},
+	chips: () => "",
+};
+
+const cdn2wad: OpDef = {
+	op: "tools",
+	console: "cdn2wad",
+	opLabel: "Tools",
+	storeId: "rvl-cdn-to-wad",
+	useStore: useRvlCdnToWadStore,
+	command: "cmd_run",
+	resultKind: "text",
+
+	title: "Convert CDN to WAD",
+	subtitle: "Builds a .wad file from a Wii CDN folder or archive.",
+	dropText: "Drop a Wii CDN folder or archive",
+	acceptedExts: [],
+	browseAlsoDirectory: true,
+	browseFilters: [{ name: "CDN archive", extensions: ARCHIVE_EXTS }],
+	progressKey: "cdn-to-wad",
+
+	fields: [
+		{
+			kind: "toggle",
+			key: "recursive",
+			label: "Recursive",
+			tooltip: "Converts each title folder and Wii CDN title archive directly inside the folder.",
+		},
+		{
+			kind: "toggle",
+			key: "cleanup",
+			label: "Cleanup",
+			tooltip: "Deletes the original Wii CDN files after the WAD is created. An archive is removed only when it holds nothing but the title, and a multi-volume rar set is always kept.",
+		},
+	],
+	outputRows: [
+		{
+			kind: "directory",
+			label: "Directory",
+			display: (store) => store.outputDir || "",
+			placeholder: "Same as source",
+			value: (store) => store.outputDir,
+			set: (store, value) => {
+				store.outputDir = value;
+			},
+			tooltip: "Directory the WAD file is written into.",
+		},
+		{
+			kind: "save",
+			label: "File",
+			display: (store) => (store.recursive ? "" : store.output),
+			placeholder: "Automatic",
+			set: setSavedFile,
+			filters: [{ name: "WAD", extensions: ["wad"] }],
+			tooltip: "Filename for the output WAD file. With Recursive on, every title folder writes its own WAD.",
+		},
+	],
+
+	showConflict: true,
+	showDryRun: false,
+	actionNote: "Runs in the global queue like everything else.",
+
+	// An archive is always a single title, so Recursive only applies to folders.
+	deriveOutput: (input, store) => {
+		if (hasArchiveExt(input)) return withOutputDir(store.output || `${stripArchiveExt(input)}.wad`, store.outputDir || dirName(input));
+		return store.recursive ? "" : withOutputDir(store.output || `${input}.wad`, store.outputDir || dirName(input));
+	},
+	buildArgs: (store, item, taskId) => {
+		const recursive = store.recursive && !hasArchiveExt(item.path);
+		const explicit = !!store.output && !recursive;
+		return runArgs(
+			"rvl.cdn_to_wad",
+			item.path,
+			explicit ? withOutputDir(store.output, store.outputDir || dirName(item.path)) : null,
+			{
+				output_dir: explicit ? null : store.outputDir || null,
+				cleanup: store.cleanup,
+				recursive,
+				on_conflict: store.onConflict,
+				skip_space_check: store.skipSpaceCheck,
+			},
+			false,
+			taskId,
+		);
+	},
+	chips: () => "",
 };
 
 const ticket: OpDef = {
@@ -459,6 +716,10 @@ function nxMergedPath(input: string, store: OpStore): string {
 	return deriveNxMergedPath(input, String(store.format));
 }
 
+function nxGameFolders(store: OpStore): boolean {
+	return store.inputMode === "folders";
+}
+
 const nxMerge: OpDef = {
 	op: "tools",
 	console: "nx-merge",
@@ -470,12 +731,28 @@ const nxMerge: OpDef = {
 
 	title: "Merge Switch NSP/XCI",
 	subtitle: "Combines multiple NSP/XCI parts into one super container.",
-	dropText: "Drop NSP or XCI files to merge",
+	dropText: "Drop NSP or XCI files or folders",
 	acceptedExts: ["nsp", "xci", ...ARCHIVE_EXTS],
 	browseFilters: [{ name: "Switch container", extensions: ["nsp", "xci", ...ARCHIVE_EXTS] }],
+	subfolderItems: nxGameFolders,
 	progressKey: "nx-merge",
 
 	fields: [
+		{
+			kind: "segmented",
+			key: "inputMode",
+			label: "Input",
+			options: [
+				{ label: "Files", value: "files" },
+				{ label: "Game folders", value: "folders" },
+			],
+			// A rerun over the same base folder leaves games merged earlier alone.
+			onSet: (store) => {
+				if (nxGameFolders(store)) store.onConflict = "skip";
+			},
+			tooltip:
+				"Files merges every staged file into one container. Game folders takes a folder where each subfolder is one game (base, updates, and DLC), merges every game into its own container, and ignores files directly in the folder. Picking Game folders sets On conflict to Skip, so games merged earlier are left alone.",
+		},
 		{
 			kind: "segmented",
 			key: "format",
@@ -485,7 +762,7 @@ const nxMerge: OpDef = {
 				{ label: "XCI", value: "xci" },
 			],
 			tooltip:
-				"NSP accepts a mix of NSP and XCI inputs. XCI requires every input to already be an XCI, and produces a bootable cartridge image.",
+				"Both formats accept any mix of NSP and XCI inputs. XCI produces a bootable cartridge image.",
 		},
 		{
 			kind: "file",
@@ -515,19 +792,22 @@ const nxMerge: OpDef = {
 		{
 			kind: "save",
 			label: "File",
-			display: (store) => store.output,
+			display: (store) => (nxGameFolders(store) ? "" : store.output),
 			placeholder: "Automatic",
 			set: setSavedFile,
 			filters: [{ name: "Switch container", extensions: ["nsp", "xci"] }],
-			tooltip: "Filename for the merged container.",
+			tooltip: "Filename for the merged container. With Game folders, every game is named after its folder.",
 		},
 	],
 
 	showConflict: true,
 	showDryRun: true,
-	actionNote: "All staged files merge into one queue job producing a single output.",
+	actionNote: "Staged files merge into one queue job. Each game folder runs as its own job.",
 
-	deriveOutput: (input, store) => withOutputDir(store.output || nxMergedPath(input, store), store.outputDir || dirName(input)),
+	deriveOutput: (input, store) =>
+		nxGameFolders(store)
+			? withOutputDir(`${input} (Merged).${store.format}`, store.outputDir)
+			: withOutputDir(store.output || nxMergedPath(input, store), store.outputDir || dirName(input)),
 	buildArgs: (store, item, taskId) => mergeArgs(store, [item.path], taskId),
 	buildArgsAll: (store, items, taskId) =>
 		mergeArgs(store, items.map((i) => i.path), taskId),
@@ -535,14 +815,18 @@ const nxMerge: OpDef = {
 };
 
 // Every staged part merges into one container, so the first input names the
-// job and the rest travel in `options.inputs`.
+// job and the rest travel in `options.inputs`. A game folder is a single input
+// the runner expands and names the output after, so only the directory travels.
 function mergeArgs(store: OpStore, inputs: string[], taskId: string): RunPayload {
+	const folder = nxGameFolders(store);
 	return runArgs(
 		"nx.merge",
 		inputs[0] ?? null,
-		withOutputDir(store.output || (inputs[0] ? nxMergedPath(inputs[0], store) : ""), store.outputDir || (inputs[0] ? dirName(inputs[0]) : "")),
+		folder
+			? null
+			: withOutputDir(store.output || (inputs[0] ? nxMergedPath(inputs[0], store) : ""), store.outputDir || (inputs[0] ? dirName(inputs[0]) : "")),
 		{
-			inputs,
+			...(folder ? { output_dir: store.outputDir || null } : { inputs }),
 			format: store.format,
 			keys: store.keys || null,
 			on_conflict: store.onConflict,
@@ -616,6 +900,158 @@ const nxSplit: OpDef = {
 			false,
 			taskId,
 		),
+	chips: () => "",
+};
+
+// Both toggles on is the runner's default, so it sends neither option.
+function extractParts(store: OpStore): Partial<RunOptions> {
+	if (store.romfs === store.exefs) return {};
+	return store.romfs ? { romfs: true } : { exefs: true };
+}
+
+const NX_EXTRACT_NO_PARTS = "Turn on RomFS or ExeFS to extract.";
+
+function extractBlocked(store: OpStore): string | null {
+	return store.romfs || store.exefs ? null : NX_EXTRACT_NO_PARTS;
+}
+
+const nxExtract: OpDef = {
+	op: "tools",
+	console: "nx-extract",
+	opLabel: "Tools",
+	storeId: "nx-extract",
+	useStore: () => useNxExtractStore(),
+	command: "cmd_run",
+	resultKind: "text",
+
+	title: "Extract Switch RomFS/ExeFS",
+	subtitle: "Extracts RomFS and ExeFS from base games, updates and DLC.",
+	dropText: "Drop NSP, XCI, NSZ or XCZ files to extract",
+	acceptedExts: ["nsp", "xci", "nsz", "xcz", ...ARCHIVE_EXTS],
+	browseFilters: [{ name: "Switch container", extensions: ["nsp", "xci", "nsz", "xcz", ...ARCHIVE_EXTS] }],
+	progressKey: "nx-extract",
+
+	fields: [
+		{
+			kind: "toggle",
+			key: "romfs",
+			label: "RomFS",
+			tooltip: "Extract the RomFS of each title into <TITLE ID>/romfs.",
+		},
+		{
+			kind: "toggle",
+			key: "exefs",
+			label: "ExeFS",
+			tooltip: "Extract the ExeFS of each title into <TITLE ID>/exefs. DLC has no ExeFS.",
+			note: (store) => extractBlocked(store) ?? false,
+		},
+		{
+			kind: "file",
+			key: "keys",
+			label: "prod.keys",
+			tooltip: NX_KEYS_TOOLTIP,
+			filters: [{ name: "Keys", extensions: ["keys", "txt", "dat"] }],
+			display: nxKeysDisplay,
+			placeholder: NX_KEYS_AUTO,
+			color: nxKeysColor,
+		},
+	],
+	note: "Add a base game with its update and DLC to extract them together. A lone update has no RomFS.",
+	outputRows: [
+		{
+			kind: "directory",
+			label: "Output directory",
+			display: (store) => store.outputDir || "",
+			placeholder: "<input>",
+			value: (store) => store.outputDir,
+			set: (store, value) => {
+				store.outputDir = value;
+			},
+			tooltip:
+				"Where the <TITLE ID> folders are written. Leave empty to use a folder named after the first input, next to it.",
+		},
+	],
+
+	renameDisabled: true,
+	showConflict: true,
+	showDryRun: true,
+	actionNote: "All staged files extract in one queue job.",
+	runBlocked: extractBlocked,
+
+	deriveOutput: (input, store) => store.outputDir || deriveNxExtractDir(input),
+	buildArgs: (store, item, taskId) => extractArgs(store, [item.path], taskId),
+	buildArgsAll: (store, items, taskId) =>
+		extractArgs(store, items.map((i) => i.path), taskId),
+	chips: () => "",
+};
+
+// Every staged file extracts in one job, so the first input names the job and
+// the rest travel in `options.inputs`.
+function extractArgs(store: OpStore, inputs: string[], taskId: string): RunPayload {
+	return runArgs(
+		"nx.extract",
+		inputs[0] ?? null,
+		store.outputDir || (inputs[0] ? deriveNxExtractDir(inputs[0]) : ""),
+		{
+			inputs,
+			...extractParts(store),
+			keys: store.keys || null,
+			on_conflict: directoryConflict(store.onConflict),
+			skip_space_check: store.skipSpaceCheck,
+		},
+		false,
+		taskId,
+	);
+}
+
+// A rebuild conflict is per written file and the default folder is never
+// empty, so rename has no meaning; it falls back to error like a directory.
+function rebuildArgs(store: OpStore, inputs: string[], taskId: string): RunPayload {
+	return runArgs(
+		"nx.rebuild",
+		inputs[0] ?? null,
+		store.outputDir || null,
+		{
+			inputs,
+			on_conflict: directoryConflict(store.onConflict),
+			skip_space_check: store.skipSpaceCheck,
+		},
+		false,
+		taskId,
+	);
+}
+
+const nxRebuild: OpDef = {
+	op: "tools",
+	console: "nx-rebuild",
+	opLabel: "Tools",
+	storeId: "nx-rebuild",
+	useStore: () => useNxRebuildStore(),
+	command: "cmd_run",
+	resultKind: "text",
+
+	title: "Rebuild DNSP / DXCI",
+	subtitle: "Writes the original DNSP or DXCI files back from NX archives.",
+	dropText: "Drop NX files",
+	acceptedExts: ["nx"],
+	browseFilters: [{ name: "NX", extensions: ["nx"] }],
+	progressKey: "nx-rebuild",
+
+	fields: [],
+	note: "An NX needs a rebuild recipe, which only archives packed from Switch containers carry. Tree-only archives are refused.",
+	outputRows: directoryOutputRows(
+		"Where the DNSP and DXCI files are written. Leave empty to write them next to the input.",
+		"Next to the input",
+	),
+
+	renameDisabled: true,
+	showConflict: true,
+	showDryRun: true,
+	actionNote: "All staged files rebuild in one queue job. On conflict applies to each rebuilt file.",
+
+	deriveOutput: (input, store) => store.outputDir || dirName(input),
+	buildArgs: (store, item, taskId) => rebuildArgs(store, [item.path], taskId),
+	buildArgsAll: (store, items, taskId) => rebuildArgs(store, items.map((i) => i.path), taskId),
 	chips: () => "",
 };
 
@@ -743,10 +1179,15 @@ export const toolOps: OpDef[] = [
 	hash,
 	playlist,
 	merge,
+	patchApply,
 	cdn2cia,
+	cdn2wua,
+	cdn2wad,
 	ticket,
 	nxMerge,
 	nxSplit,
+	nxExtract,
+	nxRebuild,
 	ctrBundle,
 	ctrUnbundle,
 ];

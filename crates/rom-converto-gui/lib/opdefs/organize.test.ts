@@ -37,6 +37,11 @@ describe("organize echo fixture", () => {
 			moveSource: true,
 			playlists: true,
 			multiDiscDirs: true,
+			bundle: true,
+			noTrim: true,
+			noMigrate: true,
+			noDecrypt: true,
+			noCompress: true,
 			allowEncrypted: true,
 			maxDepth: 2,
 			keys: "~/prod.keys",
@@ -65,6 +70,7 @@ describe("organize echo fixture", () => {
 			dirLetterCount: 2,
 			dirLetterLimit: 10,
 			dirLetterGroup: true,
+			archiveFormat: "7z",
 			zipFormat: "torrentzip",
 			zipExclude: "**/*.zip",
 			linkMode: "hardlink",
@@ -122,6 +128,11 @@ describe("organize buildArgs", () => {
 		expect(options.move_source).toBe(false);
 		expect(options.playlists).toBe(false);
 		expect(options.multi_disc_dirs).toBe(false);
+		expect(options.bundle).toBe(false);
+		expect(options.no_trim).toBe(false);
+		expect(options.no_migrate).toBe(false);
+		expect(options.no_decrypt).toBe(false);
+		expect(options.no_compress).toBe(false);
 		expect(options.allow_encrypted).toBe(false);
 		expect(options.verify_after).toBe(false);
 		expect(options.only_retail).toBe(false);
@@ -163,6 +174,16 @@ describe("organize buildArgs", () => {
 		expect(both.single).toBe(true);
 		expect(both.prefer_verified).toBe(true);
 		expect(both.prefer_revision).toBe("older");
+	});
+
+	it("sends bundle only while no_decrypt and no_compress are off", () => {
+		expect(payloadOf({ bundle: true }).request.options.bundle).toBe(true);
+		const both = payloadOf({ bundle: true, noDecrypt: true }).request.options;
+		expect(both.bundle).toBe(false);
+		expect(both.no_decrypt).toBe(true);
+		const uncompressed = payloadOf({ bundle: true, noCompress: true }).request.options;
+		expect(uncompressed.bundle).toBe(false);
+		expect(uncompressed.no_compress).toBe(true);
 	});
 
 	it("gates patch_only on the patch field and sends explicit no-op lists", () => {
@@ -224,6 +245,20 @@ describe("organize buildArgs", () => {
 		expect(buildCliCommand(payloadOf())).not.toContain("--patch-only");
 		const withPatch = buildCliCommand(payloadOf({ patch: "~/patches", patchOnly: true }));
 		expect(withPatch).toContain("--patch-only");
+	});
+});
+
+describe("organize archive format", () => {
+	it("sends the chosen archive format and echoes its flag", () => {
+		const payload = payloadOf({ archiveFormat: "7z" });
+		expect(payload.request.options.archive_format).toBe("7z");
+		expect(buildCliCommand(payload)).toContain("--archive-format 7z");
+	});
+
+	it("sends no archive format for Config default", () => {
+		const payload = payloadOf({ archiveFormat: "" });
+		expect(payload.request.options.archive_format).toBeUndefined();
+		expect(buildCliCommand(payload)).not.toContain("--archive-format");
 	});
 });
 

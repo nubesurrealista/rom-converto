@@ -2,25 +2,28 @@
 //! staging, detecting, classifying, and templating before any global pass
 //! (DAT matching, selection, layout) or execution runs.
 
+use super::cdn::Platform;
 use super::dat_match::StagedDigests;
 use super::ext_of;
 use super::headers;
 use super::place::LinkMode;
+use super::select::path_key;
 use super::trim;
 use crate::dat::tags::GameTags;
 use crate::dat::units::DatUnit;
+use crate::disc::cd::MAX_TRACKS;
 use crate::info::{DetectedConsole, InfoOptions, InfoResult, SUPPORTED_INFO_EXTENSIONS};
 use crate::microsoft::xdvdfs::PartitionKind;
 use crate::runner::is_cancelled_error;
-use crate::runner::models::RunRequest;
-use crate::util::template::retro_label_for_ext;
+use crate::runner::models::{RunOptions, RunRequest};
+use crate::util::template::{base_title_id, ctr_display_version, retro_label_for_ext};
 use crate::util::{
     CancelToken, Cancelled, ChecksumBounds, ProgressReporter, ResolvedInput, TemplateTokens,
     apply_template,
 };
 use anyhow::{Context, Result};
 use globset::GlobSet;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -78,6 +81,10 @@ pub(super) struct MemberFacts {
     pub basis: PathBuf,
     pub digests: Option<StagedDigests>,
     pub crc: Option<u32>,
+    /// A copied cue or gdi sheet's tracks in sheet order, resolved beside
+    /// `basis` like a scanned set's; empty for any other member. Its outputs
+    /// are handled long after the staging is gone.
+    pub tracks: Vec<PathBuf>,
 }
 
 /// One unit's plan: its action, naming tokens, header/trim facts, and
@@ -139,11 +146,21 @@ impl UnitPlan {
             &self.source_ext
         }
     }
+
+    /// Whether the plan only decrypts a 3DS image to its own extension
+    /// (`no_compress`), rather than decrypting and compressing it.
+    pub(super) fn decrypts_only(&self) -> bool {
+        matches!(
+            &self.action,
+            Action::Convert { op: "ctr.decrypt", ext, .. } if *ext == self.source_ext
+        )
+    }
 }
 
 /// Plans every unit and retains staged archive members for execution within
 /// the [`RETAIN_CAP`] budget. DAT digests and patch CRCs are computed before
-/// retention.
+/// retention. Under `bundle`, each unit's 3DS title is read while its
+/// staging lives, indexed like `units`.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn plan_units(
     req: &RunRequest,
@@ -155,7 +172,11 @@ pub(super) async fn plan_units(
     progress: &dyn ProgressReporter,
     file_progress: &dyn ProgressReporter,
     cancel: &CancelToken,
-) -> Result<(Vec<UnitPlan>, Vec<Option<ResolvedInput>>)> {
+) -> Result<(
+    Vec<UnitPlan>,
+    Vec<Option<ResolvedInput>>,
+    Vec<Option<super::bundle::CtrTitle>>,
+)> {
     let budget = crate::util::available_space(&std::env::temp_dir())
         .unwrap_or(0)
         .saturating_div(4)
@@ -170,6 +191,8 @@ pub(super) async fn plan_units(
         super::conflict_policy(req)? == crate::util::ConflictPolicy::OverwriteInvalid;
     let mut stagings: Vec<Option<ResolvedInput>> =
         std::iter::repeat_with(|| None).take(units.len()).collect();
+    let bundle = req.options.bundle == Some(true);
+    let mut titles = Vec::with_capacity(units.len());
     let continuations = super::split_continuations(units);
     for (index, unit) in units.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -196,6 +219,11 @@ pub(super) async fn plan_units(
             cancel,
         )
         .await?;
+        titles.push(if bundle {
+            super::bundle::probe_title(&plan, unit, resolved.as_ref(), progress, cancel).await?
+        } else {
+            None
+        });
         if (!req.dry_run || dry_run_retains(&plan, overwrite_invalid, patch_index))
             && matches!(plan.decision, Decision::Keep)
             && let Some(resolved) = resolved
@@ -215,7 +243,7 @@ pub(super) async fn plan_units(
         }
         plans.push(plan);
     }
-    Ok((plans, stagings))
+    Ok((plans, stagings, titles))
 }
 
 /// Whether a dry run keeps this plan's staging for execution: only the
@@ -337,16 +365,53 @@ async fn plan_unit(
     // image. A numbered file no scanned set reads (a stray case twin, or a
     // part past a gap) is not skipped, so it plans and reports on its own.
     if continuations.contains(&super::entry_location(&primary)) {
+        // Under `no_decrypt` or `no_compress` the set is skipped as a whole.
+        let reason =
+            if req.options.no_decrypt == Some(true) || req.options.no_compress == Some(true) {
+                "skipped with game_part1.wud"
+            } else {
+                "converted together with game_part1.wud"
+            };
         return Ok((
-            skip_plan(
-                index,
-                unit,
-                root,
-                &primary,
-                "converted together with game_part1.wud".to_string(),
-            ),
+            skip_plan(index, unit, root, &primary, reason.to_string()),
             None,
         ));
+    }
+
+    if let Some(dir) = super::cdn::title_dir(unit) {
+        let basename = dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let subdir = dir
+            .parent()
+            .and_then(|parent| parent.strip_prefix(root).ok())
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let tmd = primary.clone();
+        let platform = tokio::task::spawn_blocking(move || super::cdn::tmd_platform(&tmd))
+            .await
+            .context("reading a CDN title's TMD")?;
+        // Grouping read this header already, so only a TMD changed since
+        // fails here.
+        let plan = match platform {
+            Ok(Some((platform, title_id, version))) => cdn_plan(
+                index,
+                unit,
+                basename,
+                subdir,
+                platform,
+                title_id,
+                version,
+                &req.options,
+            ),
+            Ok(None) => skip_plan(index, unit, root, &primary, "unrecognized".to_string()),
+            Err(err) => {
+                progress.warn(&format!("{}: {err:#}", primary.display()));
+                skip_plan(index, unit, root, &primary, "unrecognized".to_string())
+            }
+        };
+        return Ok((plan, None));
     }
 
     // Archive inputs are staged before detection; any staging failure keeps
@@ -354,18 +419,54 @@ async fn plan_unit(
     let resolved = match staged {
         Ok(resolved) => resolved,
         Err(err) if is_cancelled_error(&err) => return Err(err),
-        Err(err) => {
-            let staging_error = if err.chain().any(|e| e.is::<crate::util::NoMatchingMember>()) {
-                None
-            } else {
-                progress.warn(&err.to_string());
-                Some(error_detail(&err))
+        // A CDN title's files carry no extension to pick a member by, so an
+        // archive without a convertible image may still hold one.
+        Err(err) if err.chain().any(|e| e.is::<crate::util::NoMatchingMember>()) => {
+            let path = primary.clone();
+            let token = cancel.clone();
+            let probed =
+                tokio::task::spawn_blocking(move || super::cdn::probe_archive(&path, &token))
+                    .await
+                    .context("probing archive input")?;
+            let plan = match probed {
+                Ok(super::cdn::ArchiveProbe::One(title)) => {
+                    let basename = crate::util::archive::strip_archive_ext(
+                        primary.file_name().unwrap_or_default(),
+                    );
+                    cdn_plan(
+                        index,
+                        unit,
+                        basename,
+                        input_subdir(unit, root),
+                        title.platform,
+                        title.title_id,
+                        title.version,
+                        &req.options,
+                    )
+                }
+                Ok(super::cdn::ArchiveProbe::Several) => skip_plan(
+                    index,
+                    unit,
+                    root,
+                    &primary,
+                    "holds several CDN titles; an archive converts only one".to_string(),
+                ),
+                Ok(super::cdn::ArchiveProbe::NotCdn) => {
+                    skip_plan(index, unit, root, &primary, "unrecognized".to_string())
+                }
+                Err(_) if cancel.is_cancelled() => return Err(Cancelled.into()),
+                Err(err) => {
+                    progress.warn(&format!("{}: {err:#}", primary.display()));
+                    skip_plan(index, unit, root, &primary, "unrecognized".to_string())
+                }
             };
-            let detail = staging_error
-                .clone()
-                .unwrap_or_else(|| "unrecognized".to_string());
-            let mut plan = skip_plan(index, unit, root, &primary, detail);
-            plan.staging_error = staging_error;
+            return Ok((plan, None));
+        }
+        Err(err) => {
+            progress.warn(&err.to_string());
+            let detail = error_detail(&err);
+            let mut plan = skip_plan(index, unit, root, &primary, detail.clone());
+            plan.staging_error = Some(detail);
             return Ok((plan, None));
         }
     };
@@ -379,12 +480,18 @@ async fn plan_unit(
     // disk-heavy: it belongs on the blocking pool like every other read.
     let info_source = source.to_path_buf();
     let info_keys = req.options.keys.clone();
+    let info_key = req.options.key.clone();
+    let info_seeddb = req.options.seeddb.clone();
+    let info_basis = primary.clone();
     let info = tokio::task::spawn_blocking(move || {
         crate::info::read_info(
             &info_source,
             &InfoOptions {
                 keys_path: info_keys,
                 parent_path: None,
+                key: info_key,
+                basis: Some(info_basis),
+                seeddb: info_seeddb,
             },
         )
     })
@@ -397,7 +504,7 @@ async fn plan_unit(
             None,
         ));
     };
-    let action = match classify(kind, info.as_ref(), source) {
+    let action = match classify(kind, info.as_ref(), source, &req.options) {
         Ok(action) => action,
         Err(reason) => {
             // The classify-skip row still carries the console column.
@@ -405,6 +512,57 @@ async fn plan_unit(
             return Ok((plan, None));
         }
     };
+    // A copy would place only a split WUD set's first part, while `--move`
+    // releases every part of it.
+    if action == Action::Copy
+        && kind == DetectedConsole::Wup
+        && super::unit_source_files(unit).len() > 1
+    {
+        let plan = skip_plan_with_tokens(
+            index,
+            unit,
+            root,
+            source,
+            info.as_ref(),
+            "a split WUD set cannot be copied as it is; join its parts into one .wud first",
+        );
+        return Ok((plan, None));
+    }
+    // Only `no_compress` copies a sheet. One staged out of an archive is
+    // copied as a set with the tracks staged beside it, read while the
+    // staging lives.
+    let tracks = match &resolved {
+        Some(resolved)
+            if action == Action::Copy && matches!(source_ext.as_str(), "cue" | "gdi") =>
+        {
+            match super::cue_set::staged_tracks(resolved.path(), resolved.output_basis()).await {
+                Ok(tracks) => tracks,
+                Err(err) => {
+                    progress.warn(&format!("{}: {err:#}", primary.display()));
+                    let detail = error_detail(&err);
+                    let mut plan = skip_plan(index, unit, root, &primary, detail.clone());
+                    plan.staging_error = Some(detail);
+                    return Ok((plan, None));
+                }
+            }
+        }
+        _ => Vec::new(),
+    };
+    let set_tracks = match unit {
+        DatUnit::CueSet { bins, .. } => bins.len(),
+        _ => tracks.len(),
+    };
+    if action == Action::Copy && set_tracks > MAX_TRACKS {
+        let plan = skip_plan_with_tokens(
+            index,
+            unit,
+            root,
+            source,
+            info.as_ref(),
+            &format!("a cue or gdi set with more than {MAX_TRACKS} tracks cannot be copied"),
+        );
+        return Ok((plan, None));
+    }
 
     // `link_mode` turns a Copy into a Link at plan time.
     let action = if link_mode.is_some() && action == Action::Copy {
@@ -529,6 +687,7 @@ async fn plan_unit(
             basis,
             digests,
             crc,
+            tracks,
         })
     } else {
         None
@@ -557,6 +716,86 @@ async fn plan_unit(
         decision: Decision::Keep,
     };
     Ok((plan, resolved))
+}
+
+/// A Keep plan converting a CDN title of `platform`, a 3DS title to a
+/// decrypted `.zcia`, a Wii U title to a `.wua`, and a Wii title to a
+/// `.wad`, named `basename`: the title folder's name, or the archive's
+/// without its extension. Its tokens carry the TMD's `title_id` and
+/// `version`. Under `no_decrypt` a 3DS title becomes an encrypted `.cia`,
+/// under `no_compress` a decrypted one, and under either a Wii U title is
+/// skipped.
+#[allow(clippy::too_many_arguments)]
+fn cdn_plan(
+    index: usize,
+    unit: &DatUnit,
+    basename: String,
+    input_subdir: PathBuf,
+    platform: Platform,
+    title_id: u64,
+    version: u16,
+    options: &RunOptions,
+) -> UnitPlan {
+    let target = platform.target();
+    let no_decrypt = options.no_decrypt == Some(true);
+    let no_compress = options.no_compress == Some(true);
+    let ext = if (no_decrypt || no_compress) && platform == Platform::Ctr {
+        "cia"
+    } else {
+        target.ext
+    };
+    let mut tokens = TemplateTokens::new(None, unit.display_path(), ext);
+    tokens.basename = basename;
+    set_console(&mut tokens, crate::info::console_label(target.console), "");
+    tokens.version = Some(version.to_string());
+    let content_kind = match platform {
+        Platform::Ctr => {
+            tokens.display_version = Some(ctr_display_version(version));
+            crate::nintendo::ctr::info::content_kind_from_title_id(&format!("{title_id:016X}"))
+        }
+        Platform::Wup => crate::nintendo::wup::info::content_kind_from_title_id(title_id),
+        Platform::Rvl => None,
+    };
+    if platform != Platform::Rvl {
+        tokens.title_id = Some(format!("{title_id:016X}"));
+        tokens.base_title_id = Some(format!("{:016X}", base_title_id(title_id)));
+        tokens.content_type = content_kind.map(|kind| kind.display_name().to_string());
+    }
+    UnitPlan {
+        index,
+        source: unit.display_path().to_path_buf(),
+        source_ext: String::new(),
+        action: Action::Convert {
+            op: target.op,
+            ext: ext.to_string(),
+            format: None,
+        },
+        tokens,
+        input_subdir,
+        game: None,
+        header: None,
+        strip: 0,
+        trim: None,
+        pad: 0,
+        pad_fill: 0xFF,
+        patch: None,
+        staging_error: None,
+        output_error: None,
+        match_error: None,
+        member: None,
+        desired: None,
+        decision: match platform {
+            Platform::Wup if no_decrypt => Decision::Skip(
+                "--no-decrypt cannot keep a Wii U CDN title encrypted; it only converts to WUA"
+                    .to_string(),
+            ),
+            Platform::Wup if no_compress => Decision::Skip(
+                "--no-compress cannot keep a Wii U CDN title uncompressed; it only converts to WUA"
+                    .to_string(),
+            ),
+            _ => Decision::Keep,
+        },
+    }
 }
 
 /// A Skip plan for a unit that never became actionable: unrecognized
@@ -602,7 +841,7 @@ fn skip_plan_with_tokens(
     root: &Path,
     source: &Path,
     info: Option<&InfoResult>,
-    reason: &'static str,
+    reason: &str,
 ) -> UnitPlan {
     let mut tokens = TemplateTokens::new(info, source, "");
     if tokens.console.is_none() {
@@ -673,8 +912,9 @@ pub(super) async fn stage_unit(
         return Ok(None);
     }
     let path = primary.to_path_buf();
+    let token = cancel.clone();
     match tokio::task::spawn_blocking(move || {
-        crate::util::resolve_input(&path, SUPPORTED_INFO_EXTENSIONS)
+        crate::util::resolve_input(&path, SUPPORTED_INFO_EXTENSIONS, &token)
     })
     .await
     .context("staging archive input")?
@@ -688,17 +928,25 @@ pub(super) async fn stage_unit(
 }
 
 /// The action table: maps a detected console plus parsed info to the best
-/// archival action for the unit's source extension. `Err` carries the skip
-/// reason.
+/// archival action for the unit's source extension, unless `options` keeps
+/// the source format (`no_trim`, `no_migrate`, `no_compress`) or its
+/// encryption (`no_decrypt`). `Err` carries the skip reason.
 pub(super) fn classify(
     kind: DetectedConsole,
     info: Option<&InfoResult>,
     source: &Path,
+    options: &RunOptions,
 ) -> Result<Action, &'static str> {
     let ext = ext_of(source).to_ascii_lowercase();
+    let no_trim = options.no_trim == Some(true);
+    let no_migrate = options.no_migrate == Some(true);
+    let no_decrypt = options.no_decrypt == Some(true);
+    let no_compress = options.no_compress == Some(true);
     match kind {
         DetectedConsole::Dol => match ext.as_str() {
+            "iso" | "gcm" if no_compress => Ok(Action::Copy),
             "iso" | "gcm" => Ok(dol_rvl_convert("dol.compress")),
+            "gcz" if no_migrate => Ok(Action::Copy),
             "gcz" => Ok(Action::Convert {
                 op: "dol.migrate",
                 ext: "rvz".to_string(),
@@ -708,7 +956,9 @@ pub(super) fn classify(
             _ => Err("unrecognized"),
         },
         DetectedConsole::Rvl => match ext.as_str() {
+            "iso" | "wbfs" if no_compress => Ok(Action::Copy),
             "iso" | "wbfs" => Ok(dol_rvl_convert("rvl.compress")),
+            "gcz" | "wia" if no_migrate => Ok(Action::Copy),
             "gcz" | "wia" => Ok(Action::Convert {
                 op: "rvl.migrate",
                 ext: "rvz".to_string(),
@@ -721,6 +971,34 @@ pub(super) fn classify(
             "cia" | "cci" | "3ds" | "cxi" | "3dsx" => {
                 // AM6: the compressed extension comes from the z3ds map
                 // (cia -> zcia, cci/3ds -> zcci, cxi -> zcxi, 3dsx -> z3dsx).
+                // An encrypted CIA or cartridge image is decrypted into
+                // scratch first and compressed from there (`run_conversion`);
+                // under `no_decrypt` it is compressed as it is. Under
+                // `no_compress` it is only decrypted, to the source's own
+                // extension, and anything else is copied.
+                let encrypted = matches!(
+                    info,
+                    Some(InfoResult::Ctr(ctr))
+                        if ctr.ncch_encrypted || ctr.cia_contents.iter().any(|c| c.encrypted)
+                );
+                let decrypt =
+                    encrypted && !no_decrypt && matches!(ext.as_str(), "cia" | "cci" | "3ds");
+                if no_compress {
+                    return Ok(if decrypt {
+                        Action::Convert {
+                            op: "ctr.decrypt",
+                            ext,
+                            format: None,
+                        }
+                    } else {
+                        Action::Copy
+                    });
+                }
+                let op = if decrypt {
+                    "ctr.decrypt"
+                } else {
+                    "ctr.compress"
+                };
                 let compressed = crate::nintendo::ctr::z3ds::derive_compressed_path(source);
                 let ext = compressed
                     .extension()
@@ -728,7 +1006,7 @@ pub(super) fn classify(
                     .unwrap_or("z3ds")
                     .to_string();
                 Ok(Action::Convert {
-                    op: "ctr.compress",
+                    op,
                     ext,
                     format: None,
                 })
@@ -739,6 +1017,7 @@ pub(super) fn classify(
             _ => Err("unrecognized"),
         },
         DetectedConsole::Nx => match ext.as_str() {
+            "nsp" | "xci" if no_compress => Ok(Action::Copy),
             "nsp" => Ok(Action::Convert {
                 op: "nx.compress",
                 ext: "nsz".to_string(),
@@ -752,7 +1031,12 @@ pub(super) fn classify(
             "nsz" | "xcz" | "nca" => Ok(Action::Copy),
             _ => Err("unrecognized"),
         },
+        // Decrypted Switch archives are never recompressed or DAT-matched.
+        DetectedConsole::Nup | DetectedConsole::Nxar => Err("unsupported"),
         DetectedConsole::Wup => match ext.as_str() {
+            // A WUA is decrypted and compressed, so either flag keeps the
+            // disc image.
+            "wud" | "wux" if no_decrypt || no_compress => Ok(Action::Copy),
             "wud" | "wux" => Ok(Action::Convert {
                 op: "wup.compress",
                 ext: "wua".to_string(),
@@ -762,7 +1046,7 @@ pub(super) fn classify(
             _ => Err("unrecognized"),
         },
         DetectedConsole::Chd => match info {
-            Some(InfoResult::Chd(chd)) if chd.version < 5 => Ok(Action::Convert {
+            Some(InfoResult::Chd(chd)) if chd.version < 5 && !no_migrate => Ok(Action::Convert {
                 op: "chd.migrate",
                 ext: "chd".to_string(),
                 format: None,
@@ -771,6 +1055,8 @@ pub(super) fn classify(
         },
         DetectedConsole::Cso => Ok(Action::Copy),
         DetectedConsole::Psx => match ext.as_str() {
+            // A cue set copies as a set: every track with its sheet.
+            "cue" | "iso" if no_compress => Ok(Action::Copy),
             "cue" | "iso" => Ok(Action::Convert {
                 op: "chd.compress",
                 ext: "chd".to_string(),
@@ -779,6 +1065,7 @@ pub(super) fn classify(
             _ => Err("unrecognized"),
         },
         DetectedConsole::Psp => match ext.as_str() {
+            "iso" if no_compress => Ok(Action::Copy),
             "iso" => Ok(Action::Convert {
                 op: "cso.compress",
                 ext: "cso".to_string(),
@@ -792,6 +1079,7 @@ pub(super) fn classify(
                 Some(InfoResult::Xbox(xiso)) if matches!(xiso.kind, PartitionKind::Trimmed) => {
                     Ok(Action::Copy)
                 }
+                _ if no_trim => Ok(Action::Copy),
                 _ => Ok(Action::Convert {
                     op: "xbox.convert",
                     ext: "xiso".to_string(),
@@ -801,6 +1089,7 @@ pub(super) fn classify(
         },
         DetectedConsole::Xenon => match ext.as_str() {
             "zar" => Ok(Action::Copy),
+            _ if no_compress => Ok(Action::Copy),
             _ => Ok(Action::Convert {
                 op: "xenon.compress",
                 ext: "zar".to_string(),
@@ -808,14 +1097,17 @@ pub(super) fn classify(
             }),
         },
         DetectedConsole::Ps3 => match info {
-            Some(InfoResult::Ps3(ps3)) if ps3.encrypted == Some(true) => Ok(Action::Convert {
-                op: "ps3.decrypt",
-                ext: "iso".to_string(),
-                format: None,
-            }),
+            Some(InfoResult::Ps3(ps3)) if ps3.encrypted == Some(true) && !no_decrypt => {
+                Ok(Action::Convert {
+                    op: "ps3.decrypt",
+                    ext: "iso".to_string(),
+                    format: None,
+                })
+            }
             _ => Ok(Action::Copy),
         },
         DetectedConsole::LaserDisc => match ext.as_str() {
+            "avi" if no_compress => Ok(Action::Copy),
             "avi" => Ok(Action::Convert {
                 op: "chd.compress",
                 ext: "chd".to_string(),
@@ -824,18 +1116,26 @@ pub(super) fn classify(
             _ => Err("unrecognized"),
         },
         DetectedConsole::Ntr => match ext.as_str() {
+            "nds" | "dsi" if no_compress => Ok(Action::Copy),
             "nds" | "dsi" => Ok(Action::Zip),
             _ => Err("unrecognized"),
         },
         DetectedConsole::Retro => match ext.as_str() {
-            // A .gdi sheet converts together with its track files, so it
-            // must stay ahead of the generic extension guard below.
+            // A .gdi sheet converts (or copies) together with its track
+            // files, so it must stay ahead of the generic extension guard
+            // below.
+            "gdi" if no_compress => Ok(Action::Copy),
             "gdi" => Ok(Action::Convert {
                 op: "chd.compress",
                 ext: "chd".to_string(),
                 format: None,
             }),
-            ext if crate::info::retro::RETRO_EXTENSIONS.contains(&ext) => Ok(Action::Zip),
+            ext if crate::info::retro::RETRO_EXTENSIONS.contains(&ext) => Ok(if no_compress {
+                Action::Copy
+            } else {
+                Action::Zip
+            }),
+            _ if no_compress => Ok(Action::Copy),
             // Sega disc images (Saturn, Sega CD, Dreamcast) compress to CHD.
             _ => Ok(Action::Convert {
                 op: "chd.compress",
@@ -861,8 +1161,10 @@ fn dol_rvl_convert(op: &'static str) -> Action {
 }
 
 /// Resolves every Keep plan's desired output path from its tokens; Skip
-/// plans keep `desired: None`. A Zip plan whose output matches `zip_exclude`
-/// demotes to a link (when `link_mode` is
+/// plans keep `desired: None`. A Zip plan is named with `archive_ext`, the
+/// chosen archive format's extension, and a copy or link that strips a
+/// console header with the headerless extension; a Zip plan whose output matches
+/// `zip_exclude` demotes to a link (when `link_mode` is
 /// configured) or copy of the raw payload under the source's extension. A
 /// plan whose template resolves to an invalid path (for example a hostile
 /// DAT token containing `..`) records the failure in `output_error` and
@@ -871,12 +1173,22 @@ pub(super) fn resolve_paths(
     plans: &mut [UnitPlan],
     output_dir: &Path,
     template: &str,
+    archive_ext: &str,
     zip_exclude: Option<&GlobSet>,
     link_mode: Option<LinkMode>,
 ) {
     for plan in plans.iter_mut() {
         if plan.decision != Decision::Keep {
             continue;
+        }
+        match plan.action {
+            Action::Zip => plan.tokens.ext = archive_ext.to_string(),
+            // DAT matching settles the strip, so the copy's name follows it
+            // here, like a zip member's.
+            Action::Copy | Action::Link if plan.strip > 0 => {
+                plan.tokens.ext = plan.payload_ext().to_string();
+            }
+            _ => {}
         }
         plan.tokens.input_dir = (!plan.input_subdir.as_os_str().is_empty())
             .then(|| plan.input_subdir.display().to_string());
@@ -921,6 +1233,144 @@ pub(super) fn resolve_paths(
     }
 }
 
+/// Gives a Switch, 3DS or Wii U plan without a title of its own (an update
+/// or DLC carries no NACP or SMDH) the title of a game or update of its
+/// console that this run organizes and whose title id or base title id is
+/// its base title id: the base game first, else the first such plan in
+/// input order. Runs on the base plans, one per unit in order, so the
+/// result holds, by unit index, the unit each borrowed title came from.
+pub(super) fn borrow_base_titles(plans: &mut [UnitPlan]) -> Vec<Option<usize>> {
+    let consoles = [
+        DetectedConsole::Nx,
+        DetectedConsole::Ctr,
+        DetectedConsole::Wup,
+    ]
+    .map(crate::info::console_label);
+    let dlc = Some(crate::info::ContentKind::Dlc.display_name());
+    // Keyed by console and base title id: whether the donor is the game
+    // itself, its title, and its unit.
+    let mut donors: HashMap<(&str, &str), (bool, &str, usize)> = HashMap::new();
+    for plan in plans.iter() {
+        let tokens = &plan.tokens;
+        let (Some(console), Some(title)) = (tokens.console.as_deref(), tokens.title.as_deref())
+        else {
+            continue;
+        };
+        if plan.decision != Decision::Keep
+            || !consoles.contains(&Some(console))
+            || tokens.content_type.as_deref() == dlc
+        {
+            continue;
+        }
+        for (id, is_game) in [(&tokens.title_id, true), (&tokens.base_title_id, false)] {
+            let Some(id) = id.as_deref() else {
+                continue;
+            };
+            let donor = donors
+                .entry((console, id))
+                .or_insert((is_game, title, plan.index));
+            if is_game && !donor.0 {
+                *donor = (true, title, plan.index);
+            }
+        }
+    }
+    let titles: Vec<Option<(String, usize)>> = plans
+        .iter()
+        .map(|plan| {
+            let tokens = &plan.tokens;
+            if tokens.title.is_some() {
+                return None;
+            }
+            let key = (tokens.console.as_deref()?, tokens.base_title_id.as_deref()?);
+            donors
+                .get(&key)
+                .map(|&(_, title, donor)| (title.to_string(), donor))
+        })
+        .collect();
+    plans
+        .iter_mut()
+        .zip(titles)
+        .map(|(plan, borrowed)| {
+            borrowed.map(|(title, donor)| {
+                plan.tokens.title = Some(title);
+                donor
+            })
+        })
+        .collect()
+}
+
+/// Drops each borrowed title (`donors` from [`borrow_base_titles`]) whose
+/// resolved output path equals another plan's, so an update or DLC keeps
+/// its own name instead of losing the output to the game it is named after,
+/// and resolves that plan again with `resolve`. A title borrowed from a unit
+/// this run does not organize is dropped too: that game's output from an
+/// earlier run can sit at the borrowed path with nothing in this run to
+/// claim it. A re-resolved name can land on another borrowed path, so this
+/// repeats until none collides. Paths compare like `dedupe_by_path` groups
+/// them under `fold_case`.
+pub(super) fn drop_colliding_titles(
+    plans: &mut [UnitPlan],
+    donors: &[Option<usize>],
+    fold_case: bool,
+    resolve: &dyn Fn(&mut [UnitPlan]),
+) {
+    let organized: HashSet<usize> = plans
+        .iter()
+        .filter(|plan| plan.decision == Decision::Keep)
+        .map(|plan| plan.index)
+        .collect();
+    let mut borrowed: Vec<Option<usize>> = plans.iter().map(|plan| donors[plan.index]).collect();
+    // Two dumps of one title and version share a path on purpose and
+    // `dedupe_by_path` picks between them, so only another title or version
+    // at the path collides. A plan without a title id is a title of its own.
+    let title = |at: usize, plan: &UnitPlan| {
+        let tokens = &plan.tokens;
+        match &tokens.title_id {
+            Some(id) => (
+                tokens.console.clone(),
+                Some(id.clone()),
+                tokens.version.clone(),
+                0,
+            ),
+            None => (None, None, None, at),
+        }
+    };
+    loop {
+        let mut outputs: HashMap<String, HashSet<_>> = HashMap::new();
+        for (at, plan) in plans.iter().enumerate() {
+            if let Some(desired) = plan.desired.as_deref() {
+                outputs
+                    .entry(path_key(desired, fold_case))
+                    .or_default()
+                    .insert(title(at, plan));
+            }
+        }
+        let mut dropped = false;
+        for (plan, donor) in plans.iter_mut().zip(borrowed.iter_mut()) {
+            let Some(from) = *donor else {
+                continue;
+            };
+            let collides = plan
+                .desired
+                .as_deref()
+                .is_some_and(|desired| outputs[&path_key(desired, fold_case)].len() > 1);
+            // A title the template cannot place (`..` as a folder) fails the
+            // borrower too, so it falls back to the file name as well.
+            if collides || plan.output_error.is_some() || !organized.contains(&from) {
+                *donor = None;
+                plan.tokens.title = None;
+                plan.desired = None;
+                plan.output_error = None;
+                resolve(std::slice::from_mut(plan));
+                dropped = true;
+            }
+        }
+        if !dropped {
+            return;
+        }
+    }
+}
+
 /// Flattens an error's chain into one detail string.
 pub(super) fn error_detail(err: &anyhow::Error) -> String {
     let mut detail = err.to_string();
@@ -936,6 +1386,146 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cdn_plan_tokens_come_from_the_tmd() {
+        let name = |platform, title_id, version| {
+            let unit = DatUnit::CueSet {
+                cue: PathBuf::from("lib/Title/tmd"),
+                bins: Vec::new(),
+            };
+            let plan = cdn_plan(
+                0,
+                &unit,
+                "Title".to_string(),
+                PathBuf::new(),
+                platform,
+                title_id,
+                version,
+                &RunOptions::default(),
+            );
+            apply_template(
+                "{titleId} {baseTitleId} {contentType} v{version} {displayVersion}.{ext}",
+                &plan.tokens,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            name(Platform::Ctr, 0x0004_000E_0003_0600, 0x0412),
+            PathBuf::from("0004000E00030600 0004000000030600 Update v1042 1.1.2.zcia")
+        );
+        assert_eq!(
+            name(Platform::Wup, 0x0005_000C_1010_1000, 32),
+            PathBuf::from("0005000C10101000 0005000010101000 DLC v32 32.wua")
+        );
+        // A Wii title fills only its version; the ids fall back to the name.
+        assert_eq!(
+            name(Platform::Rvl, 0x0001_0001_5241_4241, 513),
+            PathBuf::from("Title Title  v513 513.wad")
+        );
+    }
+
+    /// Under `no_decrypt` a 3DS CDN title is written as a `.cia` and a Wii U
+    /// one is skipped; a Wii title still becomes a `.wad`.
+    #[test]
+    fn cdn_plan_keeps_titles_encrypted_with_no_decrypt() {
+        let unit = DatUnit::CueSet {
+            cue: PathBuf::from("lib/Title/tmd"),
+            bins: Vec::new(),
+        };
+        let options = RunOptions {
+            no_decrypt: Some(true),
+            ..Default::default()
+        };
+        let plan = |platform, title_id| {
+            cdn_plan(
+                0,
+                &unit,
+                "Title".to_string(),
+                PathBuf::new(),
+                platform,
+                title_id,
+                0,
+                &options,
+            )
+        };
+        let target = |plan: &UnitPlan| match &plan.action {
+            Action::Convert { op, ext, .. } => (*op, ext.clone(), plan.tokens.ext.clone()),
+            other => panic!("expected convert, got {other:?}"),
+        };
+
+        let ctr = plan(Platform::Ctr, 0x0004_0000_0003_0000);
+        assert_eq!(ctr.decision, Decision::Keep);
+        assert_eq!(
+            target(&ctr),
+            ("ctr.cdn_to_cia", "cia".to_string(), "cia".to_string())
+        );
+        let rvl = plan(Platform::Rvl, 0x0001_0001_5241_4241);
+        assert_eq!(rvl.decision, Decision::Keep);
+        assert_eq!(
+            target(&rvl),
+            ("rvl.cdn_to_wad", "wad".to_string(), "wad".to_string())
+        );
+        let wup = plan(Platform::Wup, 0x0005_0000_1010_1000);
+        assert!(
+            matches!(&wup.decision, Decision::Skip(reason) if reason.contains("--no-decrypt")),
+            "{:?}",
+            wup.decision
+        );
+    }
+
+    /// Under `no_compress` a 3DS CDN title becomes a decrypted `.cia` (an
+    /// encrypted one with `no_decrypt` too) and a Wii U one is skipped,
+    /// naming the flag that skips it; a Wii title still becomes a `.wad`.
+    #[test]
+    fn cdn_plan_keeps_titles_uncompressed_with_no_compress() {
+        let unit = DatUnit::CueSet {
+            cue: PathBuf::from("lib/Title/tmd"),
+            bins: Vec::new(),
+        };
+        for (no_decrypt, skip_flag) in [(None, "--no-compress"), (Some(true), "--no-decrypt")] {
+            let options = RunOptions {
+                no_compress: Some(true),
+                no_decrypt,
+                ..Default::default()
+            };
+            let plan = |platform, title_id| {
+                cdn_plan(
+                    0,
+                    &unit,
+                    "Title".to_string(),
+                    PathBuf::new(),
+                    platform,
+                    title_id,
+                    0,
+                    &options,
+                )
+            };
+            let target = |plan: &UnitPlan| match &plan.action {
+                Action::Convert { op, ext, .. } => (*op, ext.clone(), plan.tokens.ext.clone()),
+                other => panic!("expected convert, got {other:?}"),
+            };
+
+            let ctr = plan(Platform::Ctr, 0x0004_0000_0003_0000);
+            assert_eq!(ctr.decision, Decision::Keep);
+            assert_eq!(
+                target(&ctr),
+                ("ctr.cdn_to_cia", "cia".to_string(), "cia".to_string())
+            );
+            let rvl = plan(Platform::Rvl, 0x0001_0001_5241_4241);
+            assert_eq!(rvl.decision, Decision::Keep);
+            assert_eq!(
+                target(&rvl),
+                ("rvl.cdn_to_wad", "wad".to_string(), "wad".to_string())
+            );
+            let wup = plan(Platform::Wup, 0x0005_0000_1010_1000);
+            assert!(
+                matches!(&wup.decision, Decision::Skip(reason) if reason.contains(skip_flag)),
+                "{:?}",
+                wup.decision
+            );
+        }
+    }
+
+    #[test]
     fn classify_maps_every_console_to_its_best_format() {
         let convert =
             |action: Result<Action, &'static str>| -> (&'static str, String, Option<&'static str>) {
@@ -946,53 +1536,87 @@ mod tests {
             };
         let copy = |action: Result<Action, &'static str>| matches!(action, Ok(Action::Copy));
         let path = |ext: &str| PathBuf::from(format!("game.{ext}"));
+        let opts = RunOptions::default();
         assert_eq!(
-            convert(classify(DetectedConsole::Dol, None, &path("iso"))),
+            convert(classify(DetectedConsole::Dol, None, &path("iso"), &opts)),
             ("dol.compress", "rvz".to_string(), None)
         );
         assert_eq!(
-            convert(classify(DetectedConsole::Dol, None, &path("gcm"))),
+            convert(classify(DetectedConsole::Dol, None, &path("gcm"), &opts)),
             ("dol.compress", "rvz".to_string(), None)
         );
         assert_eq!(
-            convert(classify(DetectedConsole::Dol, None, &path("gcz"))),
+            convert(classify(DetectedConsole::Dol, None, &path("gcz"), &opts)),
             ("dol.migrate", "rvz".to_string(), None)
         );
-        assert!(copy(classify(DetectedConsole::Dol, None, &path("rvz"))));
+        assert!(copy(classify(
+            DetectedConsole::Dol,
+            None,
+            &path("rvz"),
+            &opts
+        )));
         assert_eq!(
-            convert(classify(DetectedConsole::Rvl, None, &path("wia"))),
+            convert(classify(DetectedConsole::Rvl, None, &path("wia"), &opts)),
             ("rvl.migrate", "rvz".to_string(), None)
         );
         assert_eq!(
-            convert(classify(DetectedConsole::Ctr, None, &path("3ds"))),
+            convert(classify(DetectedConsole::Ctr, None, &path("3ds"), &opts)),
             ("ctr.compress", "zcci".to_string(), None)
         );
         assert_eq!(
-            convert(classify(DetectedConsole::Ctr, None, &path("cia"))),
+            convert(classify(DetectedConsole::Ctr, None, &path("cia"), &opts)),
             ("ctr.compress", "zcia".to_string(), None)
         );
-        assert!(copy(classify(DetectedConsole::Ctr, None, &path("zcci"))));
-        assert!(copy(classify(DetectedConsole::Ctr, None, &path("bcci"))));
-        assert!(copy(classify(DetectedConsole::Ctr, None, &path("bcia"))));
+        assert!(copy(classify(
+            DetectedConsole::Ctr,
+            None,
+            &path("zcci"),
+            &opts
+        )));
+        assert!(copy(classify(
+            DetectedConsole::Ctr,
+            None,
+            &path("bcci"),
+            &opts
+        )));
+        assert!(copy(classify(
+            DetectedConsole::Ctr,
+            None,
+            &path("bcia"),
+            &opts
+        )));
         assert_eq!(
-            convert(classify(DetectedConsole::Nx, None, &path("xci"))),
+            convert(classify(DetectedConsole::Nx, None, &path("xci"), &opts)),
             ("nx.compress", "xcz".to_string(), None)
         );
         assert_eq!(
-            convert(classify(DetectedConsole::Nx, None, &path("nsp"))),
+            convert(classify(DetectedConsole::Nx, None, &path("nsp"), &opts)),
             ("nx.compress", "nsz".to_string(), None)
         );
-        assert!(copy(classify(DetectedConsole::Nx, None, &path("nsz"))));
+        assert!(copy(classify(
+            DetectedConsole::Nx,
+            None,
+            &path("nsz"),
+            &opts
+        )));
         assert_eq!(
-            classify(DetectedConsole::Ntr, None, &path("nds")),
+            classify(DetectedConsole::Nup, None, &path("nup"), &opts),
+            Err("unsupported")
+        );
+        assert_eq!(
+            classify(DetectedConsole::Nxar, None, &path("nx"), &opts),
+            Err("unsupported")
+        );
+        assert_eq!(
+            classify(DetectedConsole::Ntr, None, &path("nds"), &opts),
             Ok(Action::Zip)
         );
         assert_eq!(
-            classify(DetectedConsole::Retro, None, &path("gba")),
+            classify(DetectedConsole::Retro, None, &path("gba"), &opts),
             Ok(Action::Zip)
         );
         assert_eq!(
-            convert(classify(DetectedConsole::Retro, None, &path("gdi"))),
+            convert(classify(DetectedConsole::Retro, None, &path("gdi"), &opts)),
             ("chd.compress", "chd".to_string(), None)
         );
         assert!(copy(classify(
@@ -1001,7 +1625,8 @@ mod tests {
                 version: 5,
                 ..Default::default()
             })),
-            &path("chd")
+            &path("chd"),
+            &opts
         )));
         assert_eq!(
             convert(classify(
@@ -1010,24 +1635,35 @@ mod tests {
                     version: 4,
                     ..Default::default()
                 })),
-                &path("chd")
+                &path("chd"),
+                &opts
             )),
             ("chd.migrate", "chd".to_string(), None)
         );
         assert_eq!(
-            convert(classify(DetectedConsole::Psx, None, &path("cue"))),
+            convert(classify(DetectedConsole::Psx, None, &path("cue"), &opts)),
             ("chd.compress", "chd".to_string(), None)
         );
         assert_eq!(
-            convert(classify(DetectedConsole::Psp, None, &path("iso"))),
+            convert(classify(DetectedConsole::Psp, None, &path("iso"), &opts)),
             ("cso.compress", "cso".to_string(), Some("cso"))
         );
-        assert!(copy(classify(DetectedConsole::Xbox, None, &path("xiso"))));
+        assert!(copy(classify(
+            DetectedConsole::Xbox,
+            None,
+            &path("xiso"),
+            &opts
+        )));
         assert_eq!(
-            convert(classify(DetectedConsole::Xenon, None, &path("iso"))),
+            convert(classify(DetectedConsole::Xenon, None, &path("iso"), &opts)),
             ("xenon.compress", "zar".to_string(), None)
         );
-        assert!(copy(classify(DetectedConsole::Ps3, None, &path("iso"))));
+        assert!(copy(classify(
+            DetectedConsole::Ps3,
+            None,
+            &path("iso"),
+            &opts
+        )));
         assert_eq!(
             convert(classify(
                 DetectedConsole::Ps3,
@@ -1035,18 +1671,285 @@ mod tests {
                     encrypted: Some(true),
                     ..Default::default()
                 })),
-                &path("iso")
+                &path("iso"),
+                &opts
             )),
             ("ps3.decrypt", "iso".to_string(), None)
         );
         assert_eq!(
-            convert(classify(DetectedConsole::LaserDisc, None, &path("avi"))),
+            convert(classify(
+                DetectedConsole::LaserDisc,
+                None,
+                &path("avi"),
+                &opts
+            )),
             ("chd.compress", "chd".to_string(), None)
         );
-        assert!(copy(classify(DetectedConsole::Pbp, None, &path("pbp"))));
+        assert!(copy(classify(
+            DetectedConsole::Pbp,
+            None,
+            &path("pbp"),
+            &opts
+        )));
         // A standalone .bin never gets a console kind, so the detect-failure
         // path decides its skip before classify is reached.
-        assert!(classify(DetectedConsole::Psx, None, &path("bin")).is_err());
+        assert!(classify(DetectedConsole::Psx, None, &path("bin"), &opts).is_err());
+    }
+
+    /// `no_trim` copies an Xbox full disc image and `no_migrate` copies a
+    /// CHD v1-4, GameCube GCZ, and Wii GCZ or WIA; each flag leaves the
+    /// other's rows converting.
+    #[test]
+    fn classify_copies_with_no_trim_and_no_migrate() {
+        let path = |ext: &str| PathBuf::from(format!("game.{ext}"));
+        let chd_v4 = InfoResult::Chd(crate::disc::chd::info::ChdInfo {
+            version: 4,
+            ..Default::default()
+        });
+        let off = RunOptions {
+            no_trim: Some(false),
+            no_migrate: Some(false),
+            ..Default::default()
+        };
+        let no_trim = RunOptions {
+            no_trim: Some(true),
+            ..Default::default()
+        };
+        let no_migrate = RunOptions {
+            no_migrate: Some(true),
+            ..Default::default()
+        };
+        let trim_rows = [(DetectedConsole::Xbox, None, "iso")];
+        let migrate_rows = [
+            (DetectedConsole::Chd, Some(&chd_v4), "chd"),
+            (DetectedConsole::Dol, None, "gcz"),
+            (DetectedConsole::Rvl, None, "gcz"),
+            (DetectedConsole::Rvl, None, "wia"),
+        ];
+        for (rows, keeps, other) in [
+            (&trim_rows[..], &no_trim, &no_migrate),
+            (&migrate_rows[..], &no_migrate, &no_trim),
+        ] {
+            for &(kind, info, ext) in rows {
+                let source = path(ext);
+                let converts = |options| {
+                    matches!(
+                        classify(kind, info, &source, options),
+                        Ok(Action::Convert { .. })
+                    )
+                };
+                assert!(converts(&off) && converts(other), "{kind:?} {ext}");
+                assert_eq!(
+                    classify(kind, info, &source, keeps),
+                    Ok(Action::Copy),
+                    "{kind:?} {ext}"
+                );
+            }
+        }
+        assert_eq!(
+            classify(DetectedConsole::Dol, None, &path("iso"), &no_migrate),
+            Ok(dol_rvl_convert("dol.compress"))
+        );
+    }
+
+    /// `no_decrypt` copies an encrypted PS3 ISO and a Wii U disc image, and
+    /// compresses an encrypted 3DS image as it is; off, they decrypt.
+    #[test]
+    fn classify_never_decrypts_with_no_decrypt() {
+        let path = |ext: &str| PathBuf::from(format!("game.{ext}"));
+        let ps3 = InfoResult::Ps3(crate::sony::ps3::info::Ps3Info {
+            encrypted: Some(true),
+            ..Default::default()
+        });
+        let ctr = InfoResult::Ctr(crate::nintendo::ctr::info::CtrInfo {
+            ncch_encrypted: true,
+            ..Default::default()
+        });
+        let off = RunOptions {
+            no_decrypt: Some(false),
+            ..Default::default()
+        };
+        let on = RunOptions {
+            no_decrypt: Some(true),
+            ..Default::default()
+        };
+        let op = |kind, info, ext, options| match classify(kind, info, &path(ext), options) {
+            Ok(Action::Convert { op, .. }) => op,
+            Ok(Action::Copy) => "copy",
+            other => panic!("{kind:?} {ext}: {other:?}"),
+        };
+        use DetectedConsole::{Ctr, Ps3, Rvl, Wup};
+        let rows = [
+            (Ps3, Some(&ps3), "iso", "ps3.decrypt", "copy"),
+            (Ctr, Some(&ctr), "cia", "ctr.decrypt", "ctr.compress"),
+            (Ctr, Some(&ctr), "cci", "ctr.decrypt", "ctr.compress"),
+            (Ctr, Some(&ctr), "3ds", "ctr.decrypt", "ctr.compress"),
+            (Ctr, Some(&ctr), "cxi", "ctr.compress", "ctr.compress"),
+            (Wup, None, "wud", "wup.compress", "copy"),
+            (Wup, None, "wux", "wup.compress", "copy"),
+            (Rvl, None, "wbfs", "rvl.compress", "rvl.compress"),
+        ];
+        for (kind, info, ext, decrypting, kept) in rows {
+            assert_eq!(op(kind, info, ext, &off), decrypting, "{kind:?} {ext}");
+            assert_eq!(op(kind, info, ext, &on), kept, "{kind:?} {ext}");
+        }
+    }
+
+    /// `no_compress` copies every file or cue or gdi set a row would
+    /// compress or zip, and only decrypts an encrypted 3DS image, to its own
+    /// extension. The migrate, trim, and decrypt rows still convert.
+    #[test]
+    fn classify_copies_with_no_compress() {
+        let path = |ext: &str| PathBuf::from(format!("game.{ext}"));
+        let ps3 = InfoResult::Ps3(crate::sony::ps3::info::Ps3Info {
+            encrypted: Some(true),
+            ..Default::default()
+        });
+        let ctr = InfoResult::Ctr(crate::nintendo::ctr::info::CtrInfo {
+            ncch_encrypted: true,
+            ..Default::default()
+        });
+        let chd_v4 = InfoResult::Chd(crate::disc::chd::info::ChdInfo {
+            version: 4,
+            ..Default::default()
+        });
+        let off = RunOptions {
+            no_compress: Some(false),
+            ..Default::default()
+        };
+        let on = RunOptions {
+            no_compress: Some(true),
+            ..Default::default()
+        };
+        let target = |kind, info, ext, options| match classify(kind, info, &path(ext), options) {
+            Ok(Action::Convert { op, ext, .. }) => format!("{op} {ext}"),
+            Ok(action) => action_label(&action),
+            Err(reason) => panic!("{kind:?} {ext}: {reason}"),
+        };
+        use DetectedConsole::{
+            Chd, Ctr, Dol, LaserDisc, Ntr, Nx, Ps3, Psp, Psx, Retro, Rvl, Wup, Xbox, Xenon,
+        };
+        let rows = [
+            (Dol, None, "iso", "dol.compress rvz", "copy"),
+            (Dol, None, "gcm", "dol.compress rvz", "copy"),
+            (Rvl, None, "iso", "rvl.compress rvz", "copy"),
+            (Rvl, None, "wbfs", "rvl.compress rvz", "copy"),
+            (Ctr, None, "cia", "ctr.compress zcia", "copy"),
+            (Ctr, None, "cci", "ctr.compress zcci", "copy"),
+            (Ctr, None, "3ds", "ctr.compress zcci", "copy"),
+            (Ctr, None, "cxi", "ctr.compress zcxi", "copy"),
+            (Ctr, None, "3dsx", "ctr.compress z3dsx", "copy"),
+            (
+                Ctr,
+                Some(&ctr),
+                "cia",
+                "ctr.decrypt zcia",
+                "ctr.decrypt cia",
+            ),
+            (
+                Ctr,
+                Some(&ctr),
+                "cci",
+                "ctr.decrypt zcci",
+                "ctr.decrypt cci",
+            ),
+            (
+                Ctr,
+                Some(&ctr),
+                "3ds",
+                "ctr.decrypt zcci",
+                "ctr.decrypt 3ds",
+            ),
+            (Ctr, Some(&ctr), "cxi", "ctr.compress zcxi", "copy"),
+            (Ctr, Some(&ctr), "3dsx", "ctr.compress z3dsx", "copy"),
+            (Nx, None, "nsp", "nx.compress nsz", "copy"),
+            (Nx, None, "xci", "nx.compress xcz", "copy"),
+            (Wup, None, "wud", "wup.compress wua", "copy"),
+            (Wup, None, "wux", "wup.compress wua", "copy"),
+            (Psx, None, "iso", "chd.compress chd", "copy"),
+            (Psp, None, "iso", "cso.compress cso", "copy"),
+            (Xenon, None, "iso", "xenon.compress zar", "copy"),
+            (LaserDisc, None, "avi", "chd.compress chd", "copy"),
+            (Retro, None, "iso", "chd.compress chd", "copy"),
+            (Ntr, None, "nds", "zip", "copy"),
+            (Ntr, None, "dsi", "zip", "copy"),
+            (Retro, None, "gba", "zip", "copy"),
+            (Retro, None, "smc", "zip", "copy"),
+            (Psx, None, "cue", "chd.compress chd", "copy"),
+            (Retro, None, "cue", "chd.compress chd", "copy"),
+            (Retro, None, "gdi", "chd.compress chd", "copy"),
+            (Dol, None, "gcz", "dol.migrate rvz", "dol.migrate rvz"),
+            (Rvl, None, "wia", "rvl.migrate rvz", "rvl.migrate rvz"),
+            (
+                Chd,
+                Some(&chd_v4),
+                "chd",
+                "chd.migrate chd",
+                "chd.migrate chd",
+            ),
+            (Xbox, None, "iso", "xbox.convert xiso", "xbox.convert xiso"),
+            (Ps3, Some(&ps3), "iso", "ps3.decrypt iso", "ps3.decrypt iso"),
+        ];
+        for (kind, info, ext, converts, kept) in rows {
+            assert_eq!(target(kind, info, ext, &off), converts, "{kind:?} {ext}");
+            assert_eq!(target(kind, info, ext, &on), kept, "{kind:?} {ext}");
+        }
+
+        // With `no_decrypt` too, nothing is decrypted or compressed.
+        let both = RunOptions {
+            no_compress: Some(true),
+            no_decrypt: Some(true),
+            ..Default::default()
+        };
+        for (kind, info, ext) in [
+            (Ctr, Some(&ctr), "cia"),
+            (Ctr, Some(&ctr), "cci"),
+            (Ctr, Some(&ctr), "3ds"),
+            (Ps3, Some(&ps3), "iso"),
+            (Wup, None, "wud"),
+        ] {
+            assert_eq!(target(kind, info, ext, &both), "copy", "{kind:?} {ext}");
+        }
+    }
+
+    /// A copy or link that strips a console header is named with the
+    /// headerless extension, like the zip member it would otherwise be; one
+    /// that strips nothing keeps the source's.
+    #[test]
+    fn a_stripped_copy_takes_the_headerless_extension() {
+        let out = tempfile::tempdir().unwrap();
+        for action in [Action::Copy, Action::Link] {
+            for (strip, name) in [(512, "Game.sfc"), (0, "Game.smc")] {
+                let mut tokens = TemplateTokens::new(None, Path::new("Game.smc"), "smc");
+                tokens.console = Some("Super Nintendo".to_string());
+                let mut plan = UnitPlan {
+                    source: PathBuf::from("Game.smc"),
+                    source_ext: "smc".to_string(),
+                    action: action.clone(),
+                    tokens,
+                    header: Some(headers::RomHeader {
+                        kind: "SMC",
+                        len: 512,
+                        headerless_ext: Some("sfc"),
+                    }),
+                    strip,
+                    ..plan_with_stem(0)
+                };
+                resolve_paths(
+                    std::slice::from_mut(&mut plan),
+                    out.path(),
+                    "{console}/{basename}.{ext}",
+                    "zip",
+                    None,
+                    None,
+                );
+                assert_eq!(
+                    plan.desired.unwrap().file_name().and_then(|n| n.to_str()),
+                    Some(name),
+                    "{action:?} strip {strip}"
+                );
+            }
+        }
     }
 
     /// `zip_exclude` demotes a stripped zip to a copy under the headerless
@@ -1089,6 +1992,7 @@ mod tests {
             std::slice::from_mut(&mut plan),
             out.path(),
             "{console}/{basename}.{ext}",
+            "zip",
             Some(&globs),
             None,
         );
@@ -1110,6 +2014,7 @@ mod tests {
             std::slice::from_mut(&mut plan),
             out.path(),
             "{console}/{basename}.{ext}",
+            "zip",
             Some(&globs),
             Some(LinkMode::Hard),
         );
@@ -1136,7 +2041,14 @@ mod tests {
         let mut plans = vec![good, hostile];
         let out = tempfile::tempdir().unwrap();
 
-        resolve_paths(&mut plans, out.path(), "{dat}/{basename}.{ext}", None, None);
+        resolve_paths(
+            &mut plans,
+            out.path(),
+            "{dat}/{basename}.{ext}",
+            "zip",
+            None,
+            None,
+        );
 
         assert_eq!(
             plans[0].decision,
@@ -1366,6 +2278,382 @@ mod tests {
             .unwrap();
             assert_eq!(plan.strip, expected_strip);
         }
+    }
+
+    /// A Keep copy plan of `console` read from `name`, with the given title
+    /// and raw title and base title ids.
+    fn titled_plan(
+        index: usize,
+        console: DetectedConsole,
+        name: &str,
+        title: Option<&str>,
+        title_id: &str,
+        base_title_id: &str,
+    ) -> UnitPlan {
+        let mut plan = plan_with_stem(index);
+        plan.source = PathBuf::from(name);
+        plan.action = Action::Copy;
+        plan.tokens = TemplateTokens::new(None, Path::new(name), "nsz");
+        set_console(&mut plan.tokens, crate::info::console_label(console), "");
+        plan.tokens.title = title.map(str::to_string);
+        plan.tokens.title_id = Some(title_id.to_string());
+        plan.tokens.base_title_id = Some(base_title_id.to_string());
+        plan
+    }
+
+    const GAME: &str = "0100000000010000";
+
+    /// Borrows the base titles, resolves `template` and drops the borrowed
+    /// titles that collide, the way `organize` runs these passes.
+    fn borrow_and_resolve(plans: &mut [UnitPlan], template: &str) -> Vec<Option<usize>> {
+        let resolve = |plans: &mut [UnitPlan]| {
+            resolve_paths(plans, Path::new("out"), template, "zip", None, None)
+        };
+        let borrowed = borrow_base_titles(plans);
+        resolve(plans);
+        drop_colliding_titles(plans, &borrowed, false, &resolve);
+        borrowed
+    }
+
+    fn desired(plan: &UnitPlan) -> &Path {
+        plan.desired.as_deref().expect("resolved output path")
+    }
+
+    #[test]
+    fn dlc_borrows_the_base_game_title() {
+        let mut plans = vec![
+            titled_plan(0, DetectedConsole::Nx, "game.nsp", Some("Game"), GAME, GAME),
+            titled_plan(
+                1,
+                DetectedConsole::Nx,
+                "dlc.nsp",
+                None,
+                "0100000000011001",
+                GAME,
+            ),
+        ];
+        let borrowed = borrow_and_resolve(&mut plans, "{title} [{titleId}].{ext}");
+        assert_eq!(borrowed, [None, Some(0)]);
+        assert_eq!(
+            desired(&plans[1]),
+            Path::new("out/Game [0100000000011001].nsz")
+        );
+    }
+
+    #[test]
+    fn dlc_borrows_an_update_title_without_a_base_game() {
+        let mut plans = vec![
+            titled_plan(
+                0,
+                DetectedConsole::Nx,
+                "update.nsp",
+                Some("Game"),
+                "0100000000010800",
+                GAME,
+            ),
+            titled_plan(
+                1,
+                DetectedConsole::Nx,
+                "dlc.nsp",
+                None,
+                "0100000000011001",
+                GAME,
+            ),
+        ];
+        borrow_and_resolve(&mut plans, "{title} [{titleId}].{ext}");
+        assert_eq!(plans[1].tokens.title.as_deref(), Some("Game"));
+    }
+
+    /// The base game donates before an update that comes first in input
+    /// order.
+    #[test]
+    fn base_game_title_wins_over_an_update_title() {
+        let mut plans = vec![
+            titled_plan(
+                0,
+                DetectedConsole::Nx,
+                "update.nsp",
+                Some("Update"),
+                "0100000000010800",
+                GAME,
+            ),
+            titled_plan(1, DetectedConsole::Nx, "game.nsp", Some("Game"), GAME, GAME),
+            titled_plan(
+                2,
+                DetectedConsole::Nx,
+                "dlc.nsp",
+                None,
+                "0100000000011001",
+                GAME,
+            ),
+        ];
+        borrow_and_resolve(&mut plans, "{title} [{titleId}].{ext}");
+        assert_eq!(plans[2].tokens.title.as_deref(), Some("Game"));
+    }
+
+    /// Without a donor of the same console and base title id the DLC keeps
+    /// its file name.
+    #[test]
+    fn dlc_without_a_donor_keeps_its_file_name() {
+        let mut plans = vec![
+            titled_plan(
+                0,
+                DetectedConsole::Wup,
+                "game.wua",
+                Some("Wii U Game"),
+                GAME,
+                GAME,
+            ),
+            titled_plan(
+                1,
+                DetectedConsole::Nx,
+                "other.nsp",
+                Some("Other"),
+                "0100000000020000",
+                "0100000000020000",
+            ),
+            titled_plan(
+                2,
+                DetectedConsole::Nx,
+                "dlc.nsp",
+                None,
+                "0100000000011001",
+                GAME,
+            ),
+        ];
+        let borrowed = borrow_and_resolve(&mut plans, "{title}.{ext}");
+        assert_eq!(borrowed, [None, None, None]);
+        assert_eq!(desired(&plans[2]), Path::new("out/dlc.nsz"));
+    }
+
+    /// A borrowed title that would put two DLC on the base game's output
+    /// falls back to the file name, so all three outputs stay and the base
+    /// game keeps its own.
+    #[test]
+    fn colliding_borrowed_titles_fall_back_to_the_file_name() {
+        let mut plans = vec![
+            titled_plan(0, DetectedConsole::Nx, "game.nsp", Some("Game"), GAME, GAME),
+            titled_plan(
+                1,
+                DetectedConsole::Nx,
+                "dlc1.nsp",
+                None,
+                "0100000000011001",
+                GAME,
+            ),
+            titled_plan(
+                2,
+                DetectedConsole::Nx,
+                "dlc2.nsp",
+                None,
+                "0100000000011002",
+                GAME,
+            ),
+        ];
+        borrow_and_resolve(&mut plans, "{console}/{title}.{ext}");
+        let preferences =
+            super::super::select::Preferences::from_options(&Default::default()).unwrap();
+        super::super::select::dedupe_by_path(&mut plans, &preferences, false, &|_| None);
+        let outputs: Vec<&Path> = plans.iter().map(desired).collect();
+        assert_eq!(
+            outputs,
+            [
+                Path::new("out/Switch/Game.nsz"),
+                Path::new("out/Switch/dlc1.nsz"),
+                Path::new("out/Switch/dlc2.nsz"),
+            ]
+        );
+        assert!(plans.iter().all(|plan| plan.decision == Decision::Keep));
+    }
+
+    /// A 3DS CDN DLC, which has no SMDH, takes the title of its base CIA.
+    #[test]
+    fn cdn_dlc_borrows_the_base_cia_title() {
+        let unit = DatUnit::CueSet {
+            cue: PathBuf::from("lib/dlc/tmd"),
+            bins: Vec::new(),
+        };
+        let mut plans = vec![
+            titled_plan(
+                0,
+                DetectedConsole::Ctr,
+                "game.cia",
+                Some("Game"),
+                "0004000000030600",
+                "0004000000030600",
+            ),
+            cdn_plan(
+                1,
+                &unit,
+                "dlc".to_string(),
+                PathBuf::new(),
+                Platform::Ctr,
+                0x0004_008C_0003_0600,
+                0,
+                &RunOptions::default(),
+            ),
+        ];
+        borrow_and_resolve(&mut plans, "{title} [{contentType}].{ext}");
+        assert_eq!(desired(&plans[1]), Path::new("out/Game [DLC].zcia"));
+    }
+
+    /// A DLC with a title of its own never names another DLC, and a game
+    /// that is skipped in this run names nothing.
+    #[test]
+    fn only_an_organized_game_or_update_donates() {
+        let mut titled_dlc = titled_plan(
+            0,
+            DetectedConsole::Nx,
+            "dlc1.nsp",
+            Some("Dlc One"),
+            "0100000000011001",
+            GAME,
+        );
+        titled_dlc.tokens.content_type = Some("DLC".to_string());
+        let mut plans = vec![
+            titled_dlc,
+            titled_plan(
+                1,
+                DetectedConsole::Nx,
+                "dlc2.nsp",
+                None,
+                "0100000000011002",
+                GAME,
+            ),
+        ];
+        let borrowed = borrow_and_resolve(&mut plans, "{title}.{ext}");
+        assert_eq!(borrowed, [None, None]);
+        assert_eq!(desired(&plans[1]), Path::new("out/dlc2.nsz"));
+
+        let mut game = titled_plan(0, DetectedConsole::Nx, "game.nsp", Some("Game"), GAME, GAME);
+        game.decision = Decision::Skip("filtered".to_string());
+        let mut plans = vec![
+            game,
+            titled_plan(
+                1,
+                DetectedConsole::Nx,
+                "dlc.nsp",
+                None,
+                "0100000000011001",
+                GAME,
+            ),
+        ];
+        borrow_and_resolve(&mut plans, "{title}.{ext}");
+        assert_eq!(plans[1].tokens.title, None);
+        assert_eq!(desired(&plans[1]), Path::new("out/dlc.nsz"));
+
+        // An organized update donates in place of a skipped base game.
+        let mut game = titled_plan(0, DetectedConsole::Nx, "game.nsp", Some("Game"), GAME, GAME);
+        game.decision = Decision::Skip("filtered".to_string());
+        let mut plans = vec![
+            game,
+            titled_plan(
+                1,
+                DetectedConsole::Nx,
+                "update.nsp",
+                Some("Game Update"),
+                "0100000000010800",
+                GAME,
+            ),
+            titled_plan(
+                2,
+                DetectedConsole::Nx,
+                "dlc.nsp",
+                None,
+                "0100000000011001",
+                GAME,
+            ),
+        ];
+        let borrowed = borrow_and_resolve(&mut plans, "{title} [{titleId}].{ext}");
+        assert_eq!(borrowed, [None, None, Some(1)]);
+        assert_eq!(
+            desired(&plans[2]),
+            Path::new("out/Game Update [0100000000011001].nsz")
+        );
+    }
+
+    /// A borrowed title the template cannot place falls back to the file
+    /// name instead of failing the add-on.
+    #[test]
+    fn a_borrowed_title_the_template_rejects_falls_back() {
+        let mut plans = vec![
+            titled_plan(0, DetectedConsole::Nx, "game.nsp", Some(".."), GAME, GAME),
+            titled_plan(
+                1,
+                DetectedConsole::Nx,
+                "dlc.nsp",
+                None,
+                "0100000000011001",
+                GAME,
+            ),
+        ];
+        borrow_and_resolve(&mut plans, "{title}/{basename}.{ext}");
+        assert!(plans[0].output_error.is_some());
+        assert_eq!(plans[1].output_error, None);
+        assert_eq!(desired(&plans[1]), Path::new("out/dlc/dlc.nsz"));
+    }
+
+    /// Two dumps of one DLC share the borrowed name and are left to
+    /// `dedupe_by_path`.
+    #[test]
+    fn dumps_of_one_dlc_keep_the_borrowed_title() {
+        let mut game = titled_plan(0, DetectedConsole::Nx, "game.xci", Some("Game"), GAME, GAME);
+        game.tokens.ext = "xcz".to_string();
+        let dlc = |index, name| {
+            titled_plan(
+                index,
+                DetectedConsole::Nx,
+                name,
+                None,
+                "0100000000011001",
+                GAME,
+            )
+        };
+        let mut plans = vec![game, dlc(1, "dlc a.nsp"), dlc(2, "dlc b.nsp")];
+        borrow_and_resolve(&mut plans, "{title} [{titleId}].{ext}");
+        for plan in &plans[1..] {
+            assert_eq!(desired(plan), Path::new("out/Game [0100000000011001].nsz"));
+        }
+    }
+
+    /// A DLC that falls back to its file name can land on another DLC's
+    /// borrowed name, which then falls back too.
+    #[test]
+    fn a_fallback_name_that_collides_drops_the_next_borrowed_title() {
+        const OTHER: &str = "0100000000020000";
+        let mut other = titled_plan(1, DetectedConsole::Nx, "b.xci", Some("B"), OTHER, OTHER);
+        other.tokens.ext = "xcz".to_string();
+        let mut plans = vec![
+            titled_plan(0, DetectedConsole::Nx, "a.nsp", Some("A"), GAME, GAME),
+            other,
+            titled_plan(
+                2,
+                DetectedConsole::Nx,
+                "B.nsp",
+                None,
+                "0100000000011001",
+                GAME,
+            ),
+            titled_plan(
+                3,
+                DetectedConsole::Nx,
+                "x.nsp",
+                None,
+                "0100000000021001",
+                OTHER,
+            ),
+        ];
+        borrow_and_resolve(&mut plans, "{title}.{ext}");
+        let outputs: Vec<&Path> = plans.iter().map(desired).collect();
+        assert_eq!(
+            outputs,
+            [
+                Path::new("out/A.nsz"),
+                Path::new("out/B.xcz"),
+                Path::new("out/B.nsz"),
+                Path::new("out/x.nsz"),
+            ]
+        );
     }
 
     fn plan_with_stem(index: usize) -> UnitPlan {

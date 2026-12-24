@@ -34,6 +34,12 @@ const CONFLICT_OPTIONS = [
 // Enum keys are selects so a typo cannot save an invalid value; the empty
 // value removes the key so the config default applies.
 const SELECT_OPTIONS: Record<string, { label: string; value: string }[]> = {
+	archive_format: [
+		{ label: "Zip", value: "zip" },
+		{ label: "7z", value: "7z" },
+		{ label: "tar", value: "tar" },
+		{ label: "tar.gz", value: "tar.gz" },
+	],
 	zip_format: [
 		{ label: "TorrentZip", value: "torrentzip" },
 		{ label: "RVZSTD", value: "rvzstd" },
@@ -113,6 +119,11 @@ const FORMAT_SCHEMA: Record<PresetFormat, FieldSpec[]> = {
 		{ key: "move_source", label: "Move files", kind: "bool" },
 		{ key: "playlists", label: "Write .m3u playlists", kind: "bool" },
 		{ key: "multi_disc_dirs", label: "Folder per multi-disc game", kind: "bool" },
+		{ key: "bundle", label: "Bundle 3DS updates and DLC", kind: "bool" },
+		{ key: "no_trim", label: "Keep Xbox disc images untrimmed", kind: "bool" },
+		{ key: "no_migrate", label: "Keep old CHD, GCZ, and WIA files as they are", kind: "bool" },
+		{ key: "no_decrypt", label: "Keep 3DS, PS3, and Wii U dumps encrypted", kind: "bool" },
+		{ key: "no_compress", label: "Keep files in their current format", kind: "bool" },
 		{ key: "filter_regex", label: "Name matches (regex)", kind: "lines" },
 		{ key: "filter_regex_exclude", label: "Name excludes (regex)", kind: "lines" },
 		{ key: "filter_language", label: "Languages", kind: "list" },
@@ -134,6 +145,7 @@ const FORMAT_SCHEMA: Record<PresetFormat, FieldSpec[]> = {
 		{ key: "dir_letter_count", label: "Characters per folder", kind: "number" },
 		{ key: "dir_letter_limit", label: "Folder limit", kind: "number" },
 		{ key: "dir_letter_group", label: "Range grouping", kind: "bool" },
+		{ key: "archive_format", label: "Archive format", kind: "select" },
 		{ key: "zip_format", label: "Zip format", kind: "select" },
 		{ key: "zip_exclude", label: "Don't zip matching", kind: "text" },
 		{ key: "link_mode", label: "Link mode", kind: "select" },
